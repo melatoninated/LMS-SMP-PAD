@@ -8,4 +8,16 @@ class AuditLog extends Model
 {
     public $timestamps = false;
     protected $fillable = ['user_id', 'event', 'entity_type', 'entity_id', 'detail', 'created_at'];
+
+    protected function casts(): array
+    {
+        return [
+            'created_at' => 'datetime',
+        ];
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
 }

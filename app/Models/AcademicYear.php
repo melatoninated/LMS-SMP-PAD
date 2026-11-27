@@ -25,4 +25,9 @@ class AcademicYear extends Model
     {
         return $this->hasMany(StudentClassHistory::class);
     }
+
+    public function semesters()
+    {
+        return $this->hasMany(Semester::class);
+    }
 }

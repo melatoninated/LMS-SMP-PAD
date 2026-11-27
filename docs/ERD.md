@@ -13,6 +13,7 @@ erDiagram
     ACADEMIC_YEARS ||--o{ CLASS_ROOMS : contains
     ACADEMIC_YEARS ||--o{ TEACHING_ASSIGNMENTS : applies_to
     ACADEMIC_YEARS ||--o{ COURSES : applies_to
+    ACADEMIC_YEARS ||--o{ SEMESTERS : contains
     CLASS_ROOMS ||--o{ STUDENTS : contains
     CLASS_ROOMS ||--o{ TEACHING_ASSIGNMENTS : receives
     CLASS_ROOMS ||--o{ COURSES : applies_to
@@ -96,6 +97,16 @@ erDiagram
         bigint id PK
         string code UK
         string name UK
+        bool is_deleted
+    }
+    SEMESTERS {
+        bigint id PK
+        bigint academic_year_id FK
+        int semester_number "1=Ganjil 2=Genap"
+        string name
+        date start_date
+        date end_date
+        bool is_active
         bool is_deleted
     }
     TEACHING_ASSIGNMENTS {

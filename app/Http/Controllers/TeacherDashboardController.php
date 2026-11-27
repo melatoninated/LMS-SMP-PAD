@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Exports\GradesExport;
 use App\Models\Submission;
+use App\Services\GradeReportService;
+use Illuminate\Http\Request;
 use Maatwebsite\Excel\Facades\Excel;
 
 class TeacherDashboardController extends Controller
@@ -30,8 +32,10 @@ class TeacherDashboardController extends Controller
         ]);
     }
 
-    public function exportGrades()
+    public function exportGrades(Request $request, GradeReportService $reports)
     {
-        return Excel::download(new GradesExport(auth()->user()->teacher), 'rekap_nilai.xlsx');
+        $filters = $reports->validateFilters($request);
+
+        return Excel::download(new GradesExport(auth()->user()->teacher, $filters), 'rekap_nilai.xlsx');
     }
 }
