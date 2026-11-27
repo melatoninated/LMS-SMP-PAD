@@ -13,6 +13,7 @@ use App\Models\Student;
 use App\Models\Teacher;
 use App\Models\User;
 use App\Services\AcademicYearService;
+use App\Services\AuditLogger;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
@@ -68,7 +69,7 @@ class AdminController extends Controller
     public function resetStudentPassword(Student $student)
     {
         $student->user->update(['password' => $student->birth_date->format('Ymd'), 'must_change_password' => true]);
-        AuditLog::create(['user_id' => auth()->id(), 'event' => 'student_password_reset', 'entity_type' => Student::class, 'entity_id' => $student->id, 'created_at' => now()]);
+        app(AuditLogger::class)->log('student_password_reset', ['module' => 'user_management', 'description' => 'Mereset sandi siswa '.$student->user->name, 'entity' => $student]);
 
         return back()->with('status', 'Password siswa direset ke tanggal lahir.');
     }

@@ -15,6 +15,7 @@ use App\Models\ProfilingQuestion;
 use App\Models\Submission;
 use App\Services\AcademicYearService;
 use App\Services\AssessmentService;
+use App\Services\AuditLogger;
 use App\Services\ExamService;
 use App\Services\GradeReportService;
 use Illuminate\Http\Request;
@@ -496,12 +497,20 @@ class StudentController extends Controller
         $student = $request->user()->student;
         $class = ClassRoom::where('is_active', true)->where('is_deleted', false)->findOrFail($data['class_room_id']);
         abort_unless($class->academic_year_id === $years->active()?->id && $class->grade_level === $years->studentExpectedGrade($student), 422, 'Rombel harus sesuai tingkat dan tahun ajaran aktif.');
-        DB::transaction(function () use ($student, $class, $years) {
+        $previousClass = $student->classRoom?->name;
+        DB::transaction(function () use ($student, $class, $years, $previousClass) {
             $student->update(['class_room_id' => $class->id]);
             $student->classHistories()->updateOrCreate(
                 ['academic_year_id' => $years->active()->id],
                 ['class_room_id' => $class->id]
             );
+            app(AuditLogger::class)->log('student_class_updated', [
+                'module' => 'student_update',
+                'description' => 'Memperbarui rombel menjadi '.$class->name
+                    .($previousClass ? " (sebelumnya {$previousClass})" : ''),
+                'entity' => $student,
+                'detail' => ['from' => $previousClass, 'to' => $class->name, 'academic_year_id' => $years->active()->id],
+            ]);
         });
 
         return response()->json([

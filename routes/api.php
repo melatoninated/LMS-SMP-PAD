@@ -42,6 +42,9 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('grades/report', [AdminController::class, 'gradeReport']);
         Route::get('grades/export', [AdminController::class, 'exportGrades']);
         Route::get('audit-logs', [AdminController::class, 'auditLogs']);
+        Route::get('audit-logs/filters', [AdminController::class, 'auditLogFilters']);
+        Route::get('audit-logs/export', [AdminController::class, 'exportAuditLogs']);
+        Route::get('student-updates', [AdminController::class, 'studentUpdates']);
         Route::match(['get', 'post'], 'semesters', [AdminController::class, 'semesters']);
         Route::match(['put', 'patch', 'delete'], 'semesters/{semester}', [AdminController::class, 'semester']);
         Route::post('semesters/{semester}/activate', [AdminController::class, 'activateSemester']);

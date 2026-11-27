@@ -3,9 +3,7 @@
 namespace App\Services;
 
 use App\Models\AcademicYear;
-use App\Models\AuditLog;
 use App\Models\Student;
-use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 
 class AcademicYearService
@@ -53,13 +51,10 @@ class AcademicYearService
                 ]);
             });
 
-            AuditLog::create([
-                'user_id' => Auth::id(),
-                'event' => 'academic_year_activated',
-                'entity_type' => AcademicYear::class,
-                'entity_id' => $academicYear->id,
-                'detail' => $academicYear->name,
-                'created_at' => now(),
+            app(AuditLogger::class)->log('academic_year_activated', [
+                'module' => 'master_data',
+                'description' => 'Mengaktifkan tahun ajaran '.$academicYear->name,
+                'entity' => $academicYear,
             ]);
         });
     }

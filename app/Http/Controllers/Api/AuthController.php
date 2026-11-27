@@ -5,11 +5,14 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\User;
+use App\Services\AuditLogger;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 
 class AuthController extends Controller
 {
+    public function __construct(private AuditLogger $logger) {}
+
     public function login(Request $request)
     {
         $data = $request->validate([
@@ -54,6 +57,15 @@ class AuthController extends Controller
             ->first();
 
         if (! $user || ! Hash::check($data['password'], $user->password)) {
+            $this->logger->log('login_failed', [
+                'user' => $user,
+                'role' => $role,
+                'module' => 'auth',
+                'status' => AuditLog::STATUS_FAILED,
+                'description' => 'Gagal masuk ke sistem: kredensial tidak valid',
+                'detail' => ['username' => $data['username']],
+            ]);
+
             return response()->json(['message' => 'Kredensial tidak valid'], 422);
         }
 
@@ -62,7 +74,7 @@ class AuthController extends Controller
             ['*'],
             ($data['remember'] ?? false) ? null : now()->addDay()
         )->plainTextToken;
-        AuditLog::create(['user_id' => $user->id, 'event' => 'api_login', 'created_at' => now()]);
+        $this->logger->log('api_login', ['user' => $user, 'module' => 'auth', 'description' => 'Masuk ke sistem']);
 
         return response()->json(['token' => $token, 'token_type' => 'Bearer', 'must_change_password' => $user->must_change_password, 'user' => $this->userData($user)]);
     }
@@ -75,7 +87,7 @@ class AuthController extends Controller
     public function logout(Request $request)
     {
         $request->user()->currentAccessToken()?->delete();
-        AuditLog::create(['user_id' => $request->user()->id, 'event' => 'api_logout', 'created_at' => now()]);
+        $this->logger->log('api_logout', ['user' => $request->user(), 'module' => 'auth', 'description' => 'Keluar dari sistem']);
 
         return response()->noContent();
     }
@@ -84,7 +96,7 @@ class AuthController extends Controller
     {
         $data = $request->validate(['current_password' => ['required', 'current_password'], 'password' => ['required', 'confirmed', 'min:8']]);
         $request->user()->update(['password' => $data['password'], 'must_change_password' => false]);
-        AuditLog::create(['user_id' => $request->user()->id, 'event' => 'password_changed', 'created_at' => now()]);
+        $this->logger->log('password_changed', ['user' => $request->user(), 'module' => 'auth', 'description' => 'Mengubah kata sandi']);
 
         return response()->json(['message' => 'Password berhasil diubah.']);
     }

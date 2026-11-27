@@ -13,6 +13,7 @@ use App\Models\Student;
 use App\Models\Submission;
 use App\Models\TeachingAssignment;
 use App\Services\AssessmentService;
+use App\Services\AuditLogger;
 use App\Services\GradeReportService;
 use App\Services\UploadPolicy;
 use Illuminate\Http\Request;
@@ -209,10 +210,21 @@ class TeacherController extends Controller
         $this->authorize('manage', $assessment->section->course);
 
         $data = $this->validatedAssessmentPayload($request, false);
+        $wasPublished = (bool) $assessment->is_published;
         $assessment->update($data + [
             'is_exam' => $request->has('is_exam') ? $request->boolean('is_exam') : $assessment->is_exam,
             'maximum_attempt' => $data['maximum_attempt'] ?? $assessment->maximum_attempt,
         ]);
+
+        if ($wasPublished !== (bool) $data['is_published']) {
+            $course = $assessment->loadMissing('section.course')->section?->course?->name;
+            app(AuditLogger::class)->log($data['is_published'] ? 'assessment_published' : 'assessment_unpublished', [
+                'module' => 'assessment',
+                'description' => ($data['is_published'] ? 'Mempublikasikan' : 'Membatalkan publikasi').' asesmen '
+                    .trim($assessment->title.($course ? " {$course}" : '')),
+                'entity' => $assessment,
+            ]);
+        }
 
         return response()->json(['data' => $assessment->fresh()]);
     }

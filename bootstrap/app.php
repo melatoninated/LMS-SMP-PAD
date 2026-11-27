@@ -16,6 +16,9 @@ return Application::configure(basePath: dirname(__DIR__))
             'role' => App\Http\Middleware\EnsureRole::class,
             'force.password' => App\Http\Middleware\ForcePasswordChange::class,
         ]);
+        $middleware->api(append: [
+            App\Http\Middleware\RecordApiActivity::class,
+        ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         //

@@ -11,6 +11,7 @@ class ClassRoom extends Model
         'grade_level',
         'is_active',
         'academic_year_id',
+        'homeroom_teacher_id',
         'is_deleted',
     ];
 
@@ -30,6 +31,11 @@ class ClassRoom extends Model
     public function academicYear()
     {
         return $this->belongsTo(AcademicYear::class);
+    }
+
+    public function homeroomTeacher()
+    {
+        return $this->belongsTo(Teacher::class, 'homeroom_teacher_id');
     }
 
     public function studentClassHistories()

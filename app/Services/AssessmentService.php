@@ -6,7 +6,6 @@ use App\Models\Answer;
 use App\Models\Assessment;
 use App\Models\AssessmentDraft;
 use App\Models\Course;
-use App\Models\AuditLog;
 use App\Models\ExamSession;
 use App\Models\Question;
 use App\Models\QuestionOption;
@@ -15,6 +14,7 @@ use App\Models\Submission;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use App\Services\AuditLogger;
 
 class AssessmentService
 {
@@ -280,14 +280,15 @@ class AssessmentService
                 ->where('student_id', $student->id)
                 ->delete();
 
-            AuditLog::create([
-                'user_id' => Auth::id(),
-                'event' => $auto
-                    ? 'exam_auto_submitted'
-                    : 'assessment_submitted',
-                'entity_type' => Assessment::class,
-                'entity_id' => $assessment->id,
-                'created_at' => now(),
+            $course = $assessment->loadMissing('section.course')->section?->course?->name;
+            $label = trim($assessment->title.($course ? " {$course}" : ''));
+            app(AuditLogger::class)->log($auto ? 'exam_auto_submitted' : 'assessment_submitted', [
+                'user' => $student->user,
+                'module' => $auto ? 'exam' : 'assessment',
+                'description' => $auto
+                    ? "Ujian {$label} dikumpulkan otomatis oleh sistem"
+                    : "Mengumpulkan asesmen {$label}",
+                'entity' => $assessment,
             ]);
 
             return $submission->fresh();

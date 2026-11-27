@@ -2,7 +2,7 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\AuditLog;
+use App\Services\AuditLogger;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
@@ -23,7 +23,7 @@ class AuthController extends Controller
         }
 
         $request->session()->regenerate();
-        AuditLog::create(['user_id' => Auth::id(), 'event' => 'login', 'created_at' => now()]);
+        app(AuditLogger::class)->log('login', ['module' => 'auth', 'description' => 'Masuk ke sistem']);
 
         if (Auth::user()->must_change_password) {
             return redirect()->route('password.change');
@@ -34,7 +34,7 @@ class AuthController extends Controller
 
     public function logout(Request $request)
     {
-        AuditLog::create(['user_id' => Auth::id(), 'event' => 'logout', 'created_at' => now()]);
+        app(AuditLogger::class)->log('logout', ['module' => 'auth', 'description' => 'Keluar dari sistem']);
         Auth::logout();
         $request->session()->invalidate();
         $request->session()->regenerateToken();
@@ -55,7 +55,7 @@ class AuthController extends Controller
         ]);
 
         $request->user()->update(['password' => Hash::make($data['password']), 'must_change_password' => false]);
-        AuditLog::create(['user_id' => Auth::id(), 'event' => 'password_changed', 'created_at' => now()]);
+        app(AuditLogger::class)->log('password_changed', ['module' => 'auth', 'description' => 'Mengubah kata sandi']);
 
         return redirect()->route($request->user()->role.'.dashboard')->with('status', 'Password berhasil diubah.');
     }

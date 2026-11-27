@@ -79,9 +79,9 @@ All endpoints below require an authenticated `admin`. `DELETE` endpoints perform
 | POST | `/admin/parents` | Create parent/user | `name`, existing unique `student_id`; optional `phone`, `address` | `201` `data`: parent with user/student |
 | PUT | `/admin/parents/{parent}` | Update parent | `name`, existing unique `student_id`; optional `phone`, `address` | `data`: updated parent |
 | DELETE | `/admin/parents/{parent}` | Soft-delete parent/user | — | `204` |
-| GET | `/admin/classes` | List active classes | — | `data`: classes with `students_count` |
-| POST | `/admin/classes` | Create class | unique `name`, `grade_level` 7/8/9, existing `academic_year_id` | `201` `data`: class |
-| PUT | `/admin/classes/{classRoom}` | Update class | unique `name`, `grade_level` 7/8/9, existing `academic_year_id`; optional boolean `is_active` | `data`: class |
+| GET | `/admin/classes` | List active classes | — | `data`: classes with `students_count` and `homeroom_teacher` (teacher + `user.name`, or `null`) |
+| POST | `/admin/classes` | Create class | unique `name`, `grade_level` 7/8/9, existing `academic_year_id`; optional `homeroom_teacher_id` (non-deleted teacher, wali kelas) | `201` `data`: class with `homeroom_teacher` |
+| PUT | `/admin/classes/{classRoom}` | Update class | unique `name`, `grade_level` 7/8/9, existing `academic_year_id`; optional boolean `is_active`; optional nullable `homeroom_teacher_id` | `data`: class with `homeroom_teacher` |
 | DELETE | `/admin/classes/{classRoom}` | Soft-delete class | — | `204` |
 | GET | `/admin/academic-years` | List active records | — | `data`: academic years |
 | POST | `/admin/academic-years` | Create academic year | unique `name`, unique integer `start_year` | `201` `data`: year |
@@ -98,6 +98,68 @@ All endpoints below require an authenticated `admin`. `DELETE` endpoints perform
 | DELETE | `/admin/teaching-assignments/{teachingAssignment}` | Soft-delete assignment | — | `204` |
 
 For teaching assignments, the selected class must match the submitted grade and academic year; otherwise the controller returns `422`.
+
+### Update Data Siswa (`GET /admin/student-updates`)
+
+Monitors students who still have to update their class (rombel) after the academic year changes. A student **needs an update** when they have no class, or when the recorded class grade differs from the grade expected for their cohort in the active academic year (`7 + active.start_year − cohort_year`). Only non-deleted students whose expected grade is 7–9 are included. Students fix this themselves through `PUT /student/profile/class`.
+
+Query parameters (all optional): `search` (name or NISN), `status` = `all` | `pending` | `updated`, `expected_grade` 7/8/9, `class_room_id`, `per_page` 1–100 (default 25), `page`.
+
+```json
+{
+  "summary": {
+    "total": 149, "pending": 7, "updated": 142,
+    "active_period": {
+      "academic_year": {"id": 2, "name": "2026/2027", "start_year": 2026},
+      "semester": {"id": 1, "name": "Semester Ganjil", "semester_number": 1, "label": "Ganjil"},
+      "label": "2026/2027 Ganjil"
+    }
+  },
+  "tab_counts": {"all": 149, "pending": 7, "updated": 142},
+  "data": [{
+    "id": 3, "user_id": 8, "name": "Rafi Ahmad Prasetyo", "nisn": "0098533012", "cohort_year": 2025,
+    "recorded_grade": 7, "recorded_grade_label": "Kelas VII",
+    "class_room": {"id": 3, "name": "7C", "grade_level": 7},
+    "expected_grade": 8, "expected_grade_label": "Kelas VIII",
+    "needs_update": true, "status": "pending", "status_label": "Seharusnya VIII",
+    "homeroom_teacher": {"id": 1, "name": "Rina Marlina, M.Pd.", "employee_no": "1985..."},
+    "class_updated_at": null
+  }],
+  "meta": {"current_page": 1, "last_page": 6, "per_page": 25, "total": 149, "from": 1, "to": 25}
+}
+```
+
+`summary` is always school-wide (cards). `tab_counts` applies `search`/`expected_grade`/`class_room_id` but not `status` (tab badges). Pending students are listed first. `class_updated_at` is when the student last set their class for the active year. Without an active academic year the response has zero counts, empty `data`, and a `message`.
+
+### Laporan Aktivitas (`/admin/audit-logs`)
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/admin/audit-logs` | Paginated activity log |
+| GET | `/admin/audit-logs/filters` | Dropdown options: `periods`, `roles`, `modules`, `statuses` as `{value, label}` |
+| GET | `/admin/audit-logs/export` | Same filters, downloads `log_aktivitas_YYYYMMDD_HHMMSS.xlsx` |
+
+Query parameters (all optional): `period` = `today` | `7d` | `30d` | `90d` (ignored when `date_from`/`date_to` is sent), `date_from`, `date_to` (`Y-m-d`, inclusive, WIB), `role` = `admin` | `teacher` | `student` | `parent`, `module` = `auth` | `user_management` | `master_data` | `student_update` | `learning` | `assessment` | `exam` | `report`, `status` = `success` | `failed`, `search` (user name, username, or description), `user_id`, `event`, `sort` = `latest` (default) | `oldest`, `per_page` 1–100 (default 25), `page`.
+
+The list uses Laravel's paginator shape (`data`, `current_page`, `last_page`, `per_page`, `total`, `links`, …). Each item:
+
+```json
+{
+  "id": 120, "created_at": "2026-10-27T22:41:00+07:00",
+  "event": "student_password_reset",
+  "module": "user_management", "module_label": "Manajemen Pengguna",
+  "status": "success", "status_label": "Berhasil",
+  "description": "Mereset sandi siswa Andi Pratama (8B)",
+  "detail": null, "ip_address": "203.0.113.5",
+  "role": "admin", "role_label": "Admin",
+  "user": {"id": 1, "name": "Admin Bayu", "username": "admin", "identity_label": "Username", "identity_number": "admin"},
+  "entity_type": "Student", "entity_id": 14
+}
+```
+
+`user.identity_label` is `NIP` (teacher, `teachers.employee_no`), `NISN` (student), `NISN Anak` (parent), or `Username` (admin). `user` is `null` for failed logins with an unknown username (the attempted username is in `detail.username`). Failed actions have `status: "failed"`, a description prefixed with `Gagal:`, and `detail.http_status`/`detail.message`.
+
+What is recorded automatically: logins (success and failure), logouts and password changes; every admin create/update/delete/reset/activate/import on users and master data; teacher course, section, material, assessment and question changes, assessment publish/unpublish, manual grading; student course enrollment, material completion, assessment submission, class (rombel) updates and profiling answers; grade and activity-log exports. Draft autosaves and in-exam activity pings are intentionally not logged.
 
 ## Teacher API
 

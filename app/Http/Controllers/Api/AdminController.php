@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exports\AuditLogsExport;
 use App\Exports\GradesExport;
 use App\Http\Controllers\Controller;
 use App\Imports\StudentsImport;
@@ -17,7 +18,9 @@ use App\Models\Teacher;
 use App\Models\TeachingAssignment;
 use App\Models\User;
 use App\Services\AcademicYearService;
+use App\Services\ActivityReportService;
 use App\Services\GradeReportService;
+use App\Services\StudentUpdateService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -36,7 +39,7 @@ class AdminController extends Controller
             'active_year' => AcademicYear::where('is_active', true)->where('is_deleted', false)->first(),
             'classes' => ClassRoom::where('is_deleted', false)->withCount('students')->get(),
             'alerts' => [
-                'students_need_class_update' => app(AcademicYearService::class)->studentsNeedingClassUpdate()->count(),
+                'students_need_class_update' => app(StudentUpdateService::class)->pendingCount(),
             ],
         ]]);
     }
@@ -99,7 +102,6 @@ class AdminController extends Controller
     {
         $this->ensureNotDeleted($student);
         $student->user->update(['password' => $student->birth_date->format('Ymd'), 'must_change_password' => true]);
-        AuditLog::create(['user_id' => auth()->id(), 'event' => 'student_password_reset', 'entity_type' => Student::class, 'entity_id' => $student->id, 'created_at' => now()]);
 
         return response()->json(['message' => 'Password siswa direset ke tanggal lahir (YYYYMMDD).']);
     }
@@ -111,7 +113,6 @@ class AdminController extends Controller
             ? $teacher->employee_no
             : 'GuruDev!2026';
         $teacher->user->update(['password' => $defaultPassword, 'must_change_password' => true]);
-        AuditLog::create(['user_id' => auth()->id(), 'event' => 'teacher_password_reset', 'entity_type' => Teacher::class, 'entity_id' => $teacher->id, 'created_at' => now()]);
 
         return response()->json(['message' => 'Password guru berhasil direset ke password default dan wajib diganti saat login berikutnya.']);
     }
@@ -122,7 +123,6 @@ class AdminController extends Controller
         $student = $parent->student ?? $parent->students()->first();
         abort_if($student === null, 422, 'Akun orang tua belum terhubung ke siswa.');
         $parent->user->update(['password' => $student->birth_date->format('Ymd'), 'must_change_password' => true]);
-        AuditLog::create(['user_id' => auth()->id(), 'event' => 'parent_password_reset', 'entity_type' => ParentProfile::class, 'entity_id' => $parent->id, 'created_at' => now()]);
 
         return response()->json(['message' => 'Password orang tua direset ke tanggal lahir anak (YYYYMMDD).']);
     }
@@ -174,16 +174,17 @@ class AdminController extends Controller
     public function classes(Request $request)
     {
         if ($request->isMethod('get')) {
-            return response()->json(['data' => ClassRoom::where('is_deleted', false)->withCount('students')->orderBy('grade_level')->orderBy('name')->get()]);
+            return response()->json(['data' => ClassRoom::where('is_deleted', false)->with('homeroomTeacher.user:id,name')->withCount('students')->orderBy('grade_level')->orderBy('name')->get()]);
         }
 
         $class = ClassRoom::create($request->validate([
             'name' => ['required', 'unique:class_rooms,name'],
             'grade_level' => ['required', 'integer', 'in:7,8,9'],
             'academic_year_id' => ['required', 'exists:academic_years,id'],
+            'homeroom_teacher_id' => ['nullable', Rule::exists('teachers', 'id')->where(fn ($q) => $q->where('is_deleted', false))],
         ]));
 
-        return response()->json(['data' => $class], 201);
+        return response()->json(['data' => $class->load('homeroomTeacher.user:id,name')], 201);
     }
 
     public function academicYears(Request $request)
@@ -286,8 +287,9 @@ class AdminController extends Controller
             'grade_level' => ['required', 'integer', 'in:7,8,9'],
             'academic_year_id' => ['required', 'exists:academic_years,id'],
             'is_active' => ['sometimes', 'boolean'],
+            'homeroom_teacher_id' => ['sometimes', 'nullable', Rule::exists('teachers', 'id')->where(fn ($q) => $q->where('is_deleted', false))],
         ]));
-        return response()->json(['data' => $classRoom->fresh()]);
+        return response()->json(['data' => $classRoom->fresh('homeroomTeacher.user:id,name')]);
     }
 
     public function academicYear(Request $request, AcademicYear $academicYear)
@@ -334,26 +336,34 @@ class AdminController extends Controller
 
     // ─── Laporan Aktivitas Pengguna ───────────────────────────────
 
-    public function auditLogs(Request $request)
+    public function auditLogs(Request $request, ActivityReportService $reports)
     {
-        $request->validate([
-            'user_id'   => ['nullable', 'integer', 'exists:users,id'],
-            'event'     => ['nullable', 'string', 'max:100'],
-            'date_from' => ['nullable', 'date'],
-            'date_to'   => ['nullable', 'date'],
-            'per_page'  => ['nullable', 'integer', 'min:1', 'max:100'],
-        ]);
+        $filters = $reports->validateFilters($request);
+        $paginator = $reports->query($filters)
+            ->paginate($filters['per_page'] ?? 25)
+            ->withQueryString()
+            ->through(fn (AuditLog $log) => $reports->format($log));
 
-        $query = AuditLog::query()
-            ->with('user:id,name,username,role')
-            ->when($request->user_id, fn ($q, $v) => $q->where('user_id', $v))
-            ->when($request->event, fn ($q, $v) => $q->where('event', $v))
-            ->when($request->date_from, fn ($q, $v) => $q->where('created_at', '>=', $v))
-            ->when($request->date_to, fn ($q, $v) => $q->where('created_at', '<=', Carbon::parse($v)->endOfDay()))
-            ->latest('created_at')
-            ->latest('id');
+        return response()->json($paginator);
+    }
 
-        return response()->json($query->paginate($request->integer('per_page', 25)));
+    public function auditLogFilters(ActivityReportService $reports)
+    {
+        return response()->json(['data' => $reports->filterOptions()]);
+    }
+
+    public function exportAuditLogs(Request $request, ActivityReportService $reports)
+    {
+        $filters = $reports->validateFilters($request);
+
+        return Excel::download(new AuditLogsExport($filters), 'log_aktivitas_'.now()->format('Ymd_His').'.xlsx');
+    }
+
+    // ─── Update Data Siswa ────────────────────────────────────────
+
+    public function studentUpdates(Request $request, StudentUpdateService $updates)
+    {
+        return response()->json($updates->report($updates->validateFilters($request)));
     }
 
     // ─── Master Data Semester ─────────────────────────────────────
