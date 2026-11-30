@@ -22,4 +22,9 @@ class Course extends Model
     public function teachingAssignment() { return $this->belongsTo(TeachingAssignment::class); }
     public function academicYear() { return $this->belongsTo(AcademicYear::class); }
     public function classRoom() { return $this->belongsTo(ClassRoom::class); }
+    public function syllabus() { return $this->hasOne(CourseSyllabus::class); }
+    public function learningObjectives() { return $this->hasMany(LearningObjective::class)->orderBy('position'); }
+    public function teachingSchedules() { return $this->hasMany(TeachingSchedule::class)->orderBy('day_of_week')->orderBy('start_time'); }
+    public function classAgendas() { return $this->hasMany(ClassAgenda::class)->orderBy('scheduled_at'); }
+    public function gradeLedgerEntries() { return $this->hasMany(GradeLedgerEntry::class); }
 }

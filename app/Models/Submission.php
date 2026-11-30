@@ -6,11 +6,18 @@ use Illuminate\Database\Eloquent\Model;
 
 class Submission extends Model
 {
-    protected $fillable = ['assessment_id', 'student_id', 'attempt_no', 'submitted_at', 'score', 'status', 'feedback'];
+    protected $fillable = [
+        'assessment_id', 'student_id', 'attempt_no', 'submitted_at',
+        'score', 'status', 'is_draft_grade', 'feedback', 'rubric_scores',
+    ];
 
     protected function casts(): array
     {
-        return ['submitted_at' => 'datetime'];
+        return [
+            'submitted_at' => 'datetime',
+            'is_draft_grade' => 'boolean',
+            'rubric_scores' => 'array',
+        ];
     }
 
     public function assessment() { return $this->belongsTo(Assessment::class); }

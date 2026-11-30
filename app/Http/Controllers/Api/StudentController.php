@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\AcademicYear;
+use App\Models\Answer;
 use App\Models\Assessment;
 use App\Models\AssessmentDraft;
 use App\Models\AuditLog;
@@ -12,6 +13,7 @@ use App\Models\Course;
 use App\Models\ExamSession;
 use App\Models\Material;
 use App\Models\ProfilingQuestion;
+use App\Models\Semester;
 use App\Models\Submission;
 use App\Services\AcademicYearService;
 use App\Services\AssessmentService;
@@ -19,7 +21,9 @@ use App\Services\AuditLogger;
 use App\Services\ExamService;
 use App\Services\GradeReportService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 
 class StudentController extends Controller
@@ -27,25 +31,51 @@ class StudentController extends Controller
     public function dashboard(Request $request, AcademicYearService $years)
     {
         $student = $request->user()->student;
+        $courses = Course::with([
+            'teacher:id,user_id',
+            'teacher.user:id,name',
+            'classRoom:id,name,grade_level',
+        ])
+            ->where('is_deleted', false)
+            ->where('is_active', true)
+            ->get()
+            ->filter(fn (Course $course) => app(AssessmentService::class)->canStudentViewCourse($student, $course))
+            ->values();
+
+        $this->attachCourseProgressSummary($courses, $student->id);
 
         return response()->json([
             'data' => [
                 'student' => $student->load('classRoom'),
                 'expected_grade' => $years->studentExpectedGrade($student),
                 'class_update_required' => $years->classUpdateRequired($student),
-                'courses' => Course::where('is_deleted', false)->where('is_active', true)->get()
-                    ->filter(fn (Course $course) => app(AssessmentService::class)->canStudentViewCourse($student, $course))->values(),
+                'active_semester' => $this->formatActiveSemester($years->activeSemester()),
+                'courses' => $courses,
             ],
         ]);
     }
 
     public function courses(Request $request, AcademicYearService $years)
     {
-        $grade = $years->studentExpectedGrade($request->user()->student);
+        $student = $request->user()->student;
+        $grade = $years->studentExpectedGrade($student);
+
+        $courses = Course::with([
+            'teacher:id,user_id',
+            'teacher.user:id,name',
+            'classRoom:id,name,grade_level',
+        ])
+            ->where('is_active', true)
+            ->where('is_deleted', false)
+            ->orderBy('target_grade')
+            ->get()
+            ->filter(fn (Course $course) => app(AssessmentService::class)->canStudentViewCourse($student, $course))
+            ->values();
+
+        $this->attachCourseProgressSummary($courses, $student->id);
 
         return response()->json([
-            'data' => Course::where('is_active', true)->where('is_deleted', false)->orderBy('target_grade')->get()
-                ->filter(fn (Course $course) => app(AssessmentService::class)->canStudentViewCourse($request->user()->student, $course))->values(),
+            'data' => $courses,
             'expected_grade' => $grade,
         ]);
     }
@@ -72,9 +102,12 @@ class StudentController extends Controller
         abort_unless(app(AssessmentService::class)->canStudentViewCourse($student, $course), 403);
 
         $course->load([
-                'sections.materials',
-                'sections.assessments' => fn ($query) => $query->where('is_published', true),
-            ]);
+            'teacher:id,user_id',
+            'teacher.user:id,name',
+            'classRoom:id,name,grade_level',
+            'sections.materials',
+            'sections.assessments' => fn ($query) => $query->where('is_published', true),
+        ]);
         $completedMaterialIds = DB::table('material_progress')
             ->where('student_id', $student->id)
             ->pluck('material_id')
@@ -89,9 +122,12 @@ class StudentController extends Controller
                     $completedCount++;
                 }
                 $material->setAttribute('is_completed', $isCompleted);
+                $material->setAttribute('file_url', $this->resolvePublicFileUrl($material->file_path));
             }
         }
         $course->setAttribute('completed_material_ids', $completedMaterialIds);
+        $course->setAttribute('materials_count', $totalMaterials);
+        $course->setAttribute('completed_materials_count', $completedCount);
         $course->setAttribute('progress_percent', $totalMaterials === 0 ? 0 : round($completedCount / $totalMaterials * 100, 2));
         $course->setAttribute('is_read_only', $course->academic_year_id !== null
             && $course->academic_year_id !== $years->active()?->id);
@@ -116,6 +152,68 @@ class StudentController extends Controller
             ->map(fn (Submission $submission) => $reports->formatRow($submission));
 
         return response()->json(['data' => $submissions]);
+    }
+
+    public function showSubmission(Request $request, Submission $submission, GradeReportService $reports)
+    {
+        $student = $request->user()->student;
+
+        abort_unless($submission->student_id === $student->id, 403);
+        abort_unless(
+            in_array($submission->status, ['submitted', 'graded', 'auto_submitted'], true),
+            403,
+            'Submission belum dikumpulkan.'
+        );
+
+        $submission->load([
+            'student.user',
+            'student.classRoom',
+            'assessment.section.course.teachingAssignment.subject',
+            'assessment.section.course.classRoom',
+            'assessment.section.course.academicYear',
+            'assessment.section.course.teacher.user',
+            'answers.question.options',
+        ]);
+
+        $row = $reports->formatRow($submission);
+        $showExplanation = (bool) ($submission->assessment?->getAttribute('show_explanation_after_submission') ?? false);
+
+        $answers = $submission->answers
+            ->sortBy(fn (Answer $answer) => $answer->question?->position ?? $answer->id)
+            ->map(function (Answer $answer) use ($showExplanation) {
+                $question = $answer->question;
+                $selectedOption = null;
+                if ($question && $question->type === 'multiple_choice' && $answer->answer_text !== null) {
+                    $selectedOption = $question->options->firstWhere('id', (int) $answer->answer_text);
+                }
+
+                $item = [
+                    'id' => $answer->id,
+                    'question_id' => $answer->question_id,
+                    'question_type' => $question?->type,
+                    'question_prompt' => $question?->prompt,
+                    'question_points' => $question?->points !== null ? (float) $question->points : null,
+                    'answer_text' => $answer->answer_text,
+                    'selected_option_text' => $selectedOption?->option_text,
+                    'file_path' => $answer->file_path,
+                    'file_url' => $this->resolvePublicFileUrl($answer->file_path),
+                    'is_correct' => $answer->is_correct,
+                    'points_awarded' => $answer->points_awarded !== null ? (float) $answer->points_awarded : null,
+                ];
+
+                if ($showExplanation && $question && $question->getAttribute('explanation') !== null) {
+                    $item['explanation'] = $question->getAttribute('explanation');
+                }
+
+                return $item;
+            })
+            ->values();
+
+        return response()->json([
+            'data' => $row + [
+                'answers' => $answers,
+            ],
+        ]);
     }
 
     public function gradeReport(Request $request, GradeReportService $reports)
@@ -333,6 +431,7 @@ class StudentController extends Controller
         return response()->json([
             'data' => [
                 'active_year' => $activeYear,
+                'active_semester' => $this->formatActiveSemester($years->activeSemester()),
                 'current_class' => $student->classRoom,
                 'academic_years' => $items,
             ],
@@ -363,6 +462,32 @@ class StudentController extends Controller
         ]);
     }
 
+    public function streamMaterialFile(Request $request, Material $material)
+    {
+        $student = $request->user()->student;
+
+        abort_unless(app(AssessmentService::class)->canStudentViewCourse($student, $material->section->course), 403);
+
+        $filePath = $material->file_path;
+        abort_if(empty($filePath), 404, 'File materi tidak tersedia.');
+
+        if (preg_match('/^https?:\/\//i', $filePath)) {
+            return redirect()->away($filePath);
+        }
+
+        $disk = Storage::disk('public');
+        abort_unless($disk->exists($filePath), 404, 'File materi tidak ditemukan di penyimpanan.');
+
+        $fullPath = $disk->path($filePath);
+        $mimeType = $disk->mimeType($filePath) ?: 'application/octet-stream';
+        $filename = basename($fullPath);
+
+        return response()->file($fullPath, [
+            'Content-Type' => $mimeType,
+            'Content-Disposition' => 'inline; filename="'.$filename.'"',
+        ]);
+    }
+
     public function showAssessment(
         Request $request,
         Assessment $assessment,
@@ -378,15 +503,41 @@ class StudentController extends Controller
 
         $assessment->load('questions.options');
 
-        // Jangan pernah mengirim kunci jawaban kepada siswa.
+        $hasSubmitted = Submission::where('assessment_id', $assessment->id)
+            ->where('student_id', $student->id)
+            ->whereIn('status', ['submitted', 'graded', 'auto_submitted'])
+            ->exists();
+        $showExplanation = (bool) ($assessment->getAttribute('show_explanation_after_submission') ?? false) && $hasSubmitted;
+
+        // Jangan pernah mengirim kunci jawaban (atau pembahasan sebelum submit) kepada siswa.
         foreach ($assessment->questions as $question) {
+            $hidden = ['correct_answer'];
+            if (! $showExplanation) {
+                $hidden[] = 'explanation';
+            }
+            $question->makeHidden($hidden);
             $question->options->makeHidden('is_correct');
         }
 
         $canAttempt = $service->canStudentAttempt($student, $assessment);
-        $session = $assessment->is_exam && $canAttempt
-            ? $exams->start($student, $assessment)
-            : null;
+        $isPreview = $request->boolean('preview');
+
+        if (! $assessment->is_exam) {
+            $session = null;
+        } elseif ($isPreview) {
+            $session = ExamSession::where('assessment_id', $assessment->id)
+                ->where('student_id', $student->id)
+                ->where('status', 'active')
+                ->where('expires_at', '>', now())
+                ->orderByDesc('attempt_no')
+                ->first();
+        } else {
+            $session = $canAttempt ? $exams->start($student, $assessment) : null;
+        }
+
+        $draft = AssessmentDraft::where('assessment_id', $assessment->id)
+            ->where('student_id', $student->id)
+            ->first();
 
         return response()->json([
             'data' => [
@@ -396,6 +547,7 @@ class StudentController extends Controller
                 'remaining_seconds' => $session
                     ? $exams->remainingSeconds($session)
                     : null,
+                'draft_answers' => $draft?->answers,
             ],
         ]);
     }
@@ -548,5 +700,72 @@ class StudentController extends Controller
         return response()->json([
             'message' => 'Profiling tersimpan.',
         ]);
+    }
+
+    private function attachCourseProgressSummary(Collection $courses, int $studentId): void
+    {
+        $courseIds = $courses->pluck('id')->all();
+        if (empty($courseIds)) {
+            return;
+        }
+
+        $materialRows = DB::table('materials')
+            ->join('sections', 'sections.id', '=', 'materials.section_id')
+            ->whereIn('sections.course_id', $courseIds)
+            ->select('sections.course_id', 'materials.id as material_id')
+            ->get();
+
+        $allMaterialIds = $materialRows->pluck('material_id')->all();
+        $completedLookup = empty($allMaterialIds)
+            ? []
+            : array_flip(
+                DB::table('material_progress')
+                    ->where('student_id', $studentId)
+                    ->whereIn('material_id', $allMaterialIds)
+                    ->pluck('material_id')
+                    ->all()
+            );
+
+        $grouped = $materialRows->groupBy('course_id');
+
+        foreach ($courses as $course) {
+            $rows = $grouped->get($course->id, collect());
+            $total = $rows->count();
+            $completed = $rows->filter(fn (object $row) => isset($completedLookup[$row->material_id]))->count();
+
+            $course->setAttribute('materials_count', $total);
+            $course->setAttribute('completed_materials_count', $completed);
+            $course->setAttribute('progress_percent', $total === 0 ? 0 : round($completed / $total * 100, 2));
+        }
+    }
+
+    private function formatActiveSemester(?Semester $semester): ?array
+    {
+        if (! $semester) {
+            return null;
+        }
+
+        return [
+            'id' => $semester->id,
+            'academic_year_id' => $semester->academic_year_id,
+            'name' => $semester->name,
+            'semester_number' => $semester->semester_number,
+            'start_date' => $semester->start_date?->toDateString(),
+            'end_date' => $semester->end_date?->toDateString(),
+            'is_active' => (bool) $semester->is_active,
+        ];
+    }
+
+    private function resolvePublicFileUrl(?string $filePath): ?string
+    {
+        if (empty($filePath)) {
+            return null;
+        }
+
+        if (preg_match('/^https?:\/\//i', $filePath)) {
+            return $filePath;
+        }
+
+        return Storage::disk('public')->url($filePath);
     }
 }

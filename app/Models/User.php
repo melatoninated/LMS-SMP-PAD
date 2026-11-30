@@ -40,4 +40,9 @@ class User extends Authenticatable
     {
         return $this->hasOne(ParentProfile::class);
     }
+
+    public function inAppNotifications()
+    {
+        return $this->hasMany(UserNotification::class);
+    }
 }

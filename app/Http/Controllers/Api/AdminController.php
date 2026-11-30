@@ -32,6 +32,7 @@ class AdminController extends Controller
     public function dashboard()
     {
         return response()->json(['data' => [
+            'users' => User::where('is_deleted', false)->count(),
             'students' => Student::where('is_deleted', false)->count(),
             'teachers' => Teacher::where('is_deleted', false)->count(),
             'parents' => ParentProfile::where('is_deleted', false)->count(),
@@ -76,7 +77,72 @@ class AdminController extends Controller
     public function students(Request $request)
     {
         if ($request->isMethod('get')) {
-            return response()->json(['data' => Student::where('is_deleted', false)->with(['user', 'classRoom'])->get()]);
+            $students = Student::where('is_deleted', false)->with(['user', 'classRoom'])->get();
+            $userIds = $students->pluck('user_id')->filter()->unique()->values();
+
+            $now = now();
+            $tokenStats = $userIds->isEmpty()
+                ? collect()
+                : DB::table('personal_access_tokens')
+                    ->select('tokenable_id')
+                    ->selectRaw('SUM(CASE WHEN expires_at IS NULL OR expires_at > ? THEN 1 ELSE 0 END) as active_tokens_count', [$now])
+                    ->selectRaw('MAX(COALESCE(last_used_at, created_at)) as last_token_activity_at')
+                    ->selectRaw('MAX(created_at) as last_token_created_at')
+                    ->where('tokenable_type', User::class)
+                    ->whereIn('tokenable_id', $userIds)
+                    ->groupBy('tokenable_id')
+                    ->get()
+                    ->keyBy('tokenable_id');
+
+            $auditStats = $userIds->isEmpty()
+                ? collect()
+                : DB::table('audit_logs')
+                    ->select('user_id')
+                    ->selectRaw('MAX(created_at) as last_audit_at')
+                    ->selectRaw("MAX(CASE WHEN event IN ('api_login', 'login') AND status = ? THEN created_at END) as last_login_at", [AuditLog::STATUS_SUCCESS])
+                    ->whereIn('user_id', $userIds)
+                    ->groupBy('user_id')
+                    ->get()
+                    ->keyBy('user_id');
+
+            $activeLoginCount = 0;
+            $mustChangePasswordCount = 0;
+
+            $students->each(function (Student $student) use ($tokenStats, $auditStats, &$activeLoginCount, &$mustChangePasswordCount) {
+                $token = $tokenStats->get($student->user_id);
+                $audit = $auditStats->get($student->user_id);
+
+                $isLoggedIn = $token !== null && (int) $token->active_tokens_count > 0;
+                if ($isLoggedIn) {
+                    $activeLoginCount++;
+                }
+
+                if ($student->user?->must_change_password) {
+                    $mustChangePasswordCount++;
+                }
+
+                $lastLoginRaw = $audit?->last_login_at ?? $token?->last_token_created_at;
+                $lastActivityCandidates = array_filter([
+                    $token?->last_token_activity_at,
+                    $audit?->last_audit_at,
+                ]);
+                $lastActivityRaw = empty($lastActivityCandidates)
+                    ? null
+                    : collect($lastActivityCandidates)->map(fn ($ts) => Carbon::parse($ts))->max();
+
+                $student->setAttribute('is_logged_in', $isLoggedIn);
+                $student->setAttribute('last_login_at', $lastLoginRaw ? Carbon::parse($lastLoginRaw)->toIso8601String() : null);
+                $student->setAttribute('last_activity_at', $lastActivityRaw?->toIso8601String());
+            });
+
+            return response()->json([
+                'data' => $students,
+                'summary' => [
+                    'total_students' => $students->count(),
+                    'active_login_students' => $activeLoginCount,
+                    'must_change_password_students' => $mustChangePasswordCount,
+                ],
+            ]);
         }
 
         $data = $request->validate([
@@ -86,24 +152,47 @@ class AdminController extends Controller
             'cohort_year' => ['required', 'integer'],
             'class_room_id' => ['nullable', 'exists:class_rooms,id'],
         ]);
-        $user = User::create([
-            'name' => $data['name'],
-            'username' => $data['nisn'],
-            'password' => Carbon::parse($data['birth_date'])->format('Ymd'),
-            'role' => 'student',
-            'must_change_password' => true,
-        ]);
-        unset($data['name']);
 
-        return response()->json(['data' => Student::create($data + ['user_id' => $user->id])->load(['user', 'classRoom'])], 201);
+        $student = DB::transaction(function () use ($data) {
+            $name = $data['name'];
+            $defaultPassword = Carbon::parse($data['birth_date'])->format('dmY');
+
+            $user = User::create([
+                'name' => $name,
+                'username' => $data['nisn'],
+                'password' => $defaultPassword,
+                'role' => 'student',
+                'must_change_password' => true,
+            ]);
+            unset($data['name']);
+
+            $student = Student::create($data + ['user_id' => $user->id]);
+
+            $parentUser = User::create([
+                'name' => 'Orang Tua '.$name,
+                'username' => $data['nisn'],
+                'password' => $defaultPassword,
+                'role' => 'parent',
+                'must_change_password' => true,
+            ]);
+            $parent = ParentProfile::create([
+                'user_id' => $parentUser->id,
+                'student_id' => $student->id,
+            ]);
+            $parent->students()->attach($student);
+
+            return $student;
+        });
+
+        return response()->json(['data' => $student->load(['user', 'classRoom', 'parentProfile.user'])], 201);
     }
 
     public function resetStudentPassword(Student $student)
     {
         $this->ensureNotDeleted($student);
-        $student->user->update(['password' => $student->birth_date->format('Ymd'), 'must_change_password' => true]);
+        $student->user->update(['password' => $student->birth_date->format('dmY'), 'must_change_password' => true]);
 
-        return response()->json(['message' => 'Password siswa direset ke tanggal lahir (YYYYMMDD).']);
+        return response()->json(['message' => 'Password siswa direset ke tanggal lahir (DDMMYYYY).']);
     }
 
     public function resetTeacherPassword(Teacher $teacher)
@@ -122,9 +211,9 @@ class AdminController extends Controller
         $this->ensureNotDeleted($parent);
         $student = $parent->student ?? $parent->students()->first();
         abort_if($student === null, 422, 'Akun orang tua belum terhubung ke siswa.');
-        $parent->user->update(['password' => $student->birth_date->format('Ymd'), 'must_change_password' => true]);
+        $parent->user->update(['password' => $student->birth_date->format('dmY'), 'must_change_password' => true]);
 
-        return response()->json(['message' => 'Password orang tua direset ke tanggal lahir anak (YYYYMMDD).']);
+        return response()->json(['message' => 'Password orang tua direset ke tanggal lahir anak (DDMMYYYY).']);
     }
 
     public function importStudents(Request $request)
@@ -156,7 +245,7 @@ class AdminController extends Controller
         $user = User::create([
             'name' => $data['name'],
             'username' => Student::findOrFail($data['student_id'])->nisn,
-            'password' => Student::findOrFail($data['student_id'])->birth_date->format('Ymd'),
+            'password' => Student::findOrFail($data['student_id'])->birth_date->format('dmY'),
             'role' => 'parent',
             'must_change_password' => true,
         ]);
@@ -320,18 +409,108 @@ class AdminController extends Controller
 
     public function teachingAssignments(Request $request)
     {
-        if ($request->isMethod('get')) return response()->json(['data' => TeachingAssignment::where('is_deleted', false)->with('teacher.user', 'subject', 'academicYear', 'classRoom')->get()]);
-        $data = $this->validatedAssignment($request);
-        $assignment = TeachingAssignment::create($data);
-        return response()->json(['data' => $assignment->load('teacher.user', 'subject', 'academicYear', 'classRoom')], 201);
+        if ($request->isMethod('get')) {
+            $assignments = TeachingAssignment::where('is_deleted', false)
+                ->with('teacher.user', 'subject', 'academicYear', 'classRoom')
+                ->get();
+
+            $grouped = $assignments
+                ->groupBy(fn (TeachingAssignment $item) => "{$item->teacher_id}-{$item->subject_id}-{$item->academic_year_id}-{$item->grade_level}")
+                ->map(fn ($group) => $this->formatGroupedAssignment($group))
+                ->values();
+
+            return response()->json(['data' => $grouped]);
+        }
+
+        $validated = $this->validatedAssignments($request);
+
+        DB::transaction(function () use ($validated) {
+            $subject = Subject::findOrFail($validated['subject_id']);
+
+            foreach ($validated['class_room_ids'] as $classRoomId) {
+                $this->upsertAssignmentWithCourse($validated, $classRoomId, $subject);
+            }
+        });
+
+        $group = $this->fetchAssignmentGroup(
+            $validated['teacher_id'],
+            $validated['subject_id'],
+            $validated['academic_year_id'],
+            $validated['grade_level']
+        );
+
+        return response()->json([
+            'data' => $this->formatGroupedAssignment($group),
+            'meta' => ['created_count' => count($validated['class_room_ids'])],
+        ], 201);
     }
 
     public function teachingAssignment(Request $request, TeachingAssignment $teachingAssignment)
     {
         $this->ensureNotDeleted($teachingAssignment);
-        if ($request->isMethod('delete')) return $this->softDelete($teachingAssignment);
-        $teachingAssignment->update($this->validatedAssignment($request, $teachingAssignment->id));
-        return response()->json(['data' => $teachingAssignment->fresh('teacher.user', 'subject', 'academicYear', 'classRoom')]);
+
+        $groupAssignments = TeachingAssignment::where('is_deleted', false)
+            ->where('teacher_id', $teachingAssignment->teacher_id)
+            ->where('subject_id', $teachingAssignment->subject_id)
+            ->where('academic_year_id', $teachingAssignment->academic_year_id)
+            ->where('grade_level', $teachingAssignment->grade_level)
+            ->get();
+
+        if ($request->isMethod('delete')) {
+            DB::transaction(function () use ($groupAssignments) {
+                $ids = $groupAssignments->pluck('id');
+                TeachingAssignment::whereIn('id', $ids)->update(['is_deleted' => true]);
+                Course::whereIn('teaching_assignment_id', $ids)->update([
+                    'is_deleted' => true,
+                    'is_active' => false,
+                ]);
+            });
+
+            return response()->noContent();
+        }
+
+        $validated = $this->validatedAssignments($request, $groupAssignments->pluck('id')->all());
+
+        DB::transaction(function () use ($teachingAssignment, $groupAssignments, $validated) {
+            $subject = Subject::findOrFail($validated['subject_id']);
+            $sameKey = $teachingAssignment->teacher_id === $validated['teacher_id']
+                && $teachingAssignment->subject_id === $validated['subject_id']
+                && $teachingAssignment->academic_year_id === $validated['academic_year_id'];
+
+            if ($sameKey) {
+                $toDeleteIds = $groupAssignments
+                    ->reject(fn (TeachingAssignment $item) => in_array($item->class_room_id, $validated['class_room_ids'], true))
+                    ->pluck('id');
+
+                if ($toDeleteIds->isNotEmpty()) {
+                    TeachingAssignment::whereIn('id', $toDeleteIds)->update(['is_deleted' => true]);
+                    Course::whereIn('teaching_assignment_id', $toDeleteIds)->update([
+                        'is_deleted' => true,
+                        'is_active' => false,
+                    ]);
+                }
+            } else {
+                $ids = $groupAssignments->pluck('id');
+                TeachingAssignment::whereIn('id', $ids)->update(['is_deleted' => true]);
+                Course::whereIn('teaching_assignment_id', $ids)->update([
+                    'is_deleted' => true,
+                    'is_active' => false,
+                ]);
+            }
+
+            foreach ($validated['class_room_ids'] as $classRoomId) {
+                $this->upsertAssignmentWithCourse($validated, $classRoomId, $subject);
+            }
+        });
+
+        $group = $this->fetchAssignmentGroup(
+            $validated['teacher_id'],
+            $validated['subject_id'],
+            $validated['academic_year_id'],
+            $validated['grade_level']
+        );
+
+        return response()->json(['data' => $this->formatGroupedAssignment($group)]);
     }
 
     // ─── Laporan Aktivitas Pengguna ───────────────────────────────
@@ -368,11 +547,19 @@ class AdminController extends Controller
 
     // ─── Master Data Semester ─────────────────────────────────────
 
-    public function semesters(Request $request)
+    public function semesters(Request $request, AcademicYearService $academicYearService)
     {
+        $academicYearRelation = ['academicYear' => function ($query) {
+            $query->select('id', 'name', 'start_year', 'is_active')
+                ->withCount([
+                    'classRooms' => fn ($q) => $q->where('is_deleted', false),
+                    'studentClassHistories as students_count',
+                ]);
+        }];
+
         if ($request->isMethod('get')) {
             return response()->json(['data' => Semester::where('is_deleted', false)
-                ->with('academicYear:id,name,start_year')
+                ->with($academicYearRelation)
                 ->orderByDesc('academic_year_id')
                 ->orderBy('semester_number')
                 ->get()]);
@@ -384,17 +571,45 @@ class AdminController extends Controller
             'name'             => ['required', 'string', 'max:100'],
             'start_date'       => ['nullable', 'date'],
             'end_date'         => ['nullable', 'date', 'after_or_equal:start_date'],
+            'is_active'        => ['sometimes', 'boolean'],
         ]);
 
-        $exists = Semester::where('academic_year_id', $data['academic_year_id'])
+        $activate = (bool) ($data['is_active'] ?? false);
+        unset($data['is_active']);
+
+        $existing = Semester::where('academic_year_id', $data['academic_year_id'])
             ->where('semester_number', $data['semester_number'])
-            ->where('is_deleted', false)
-            ->exists();
-        abort_if($exists, 422, 'Semester tersebut sudah ada untuk tahun ajaran ini.');
+            ->first();
 
-        $semester = Semester::create($data);
+        abort_if($existing && ! $existing->is_deleted, 422, 'Semester tersebut sudah ada untuk tahun ajaran ini.');
 
-        return response()->json(['data' => $semester->load('academicYear:id,name,start_year')], 201);
+        $semester = DB::transaction(function () use ($existing, $data, $activate, $academicYearService) {
+            if ($activate) {
+                $academicYear = AcademicYear::where('is_deleted', false)->findOrFail($data['academic_year_id']);
+                if (! $academicYear->is_active) {
+                    $academicYearService->activate($academicYear);
+                }
+
+                Semester::where('is_deleted', false)->update(['is_active' => false]);
+            }
+
+            if ($existing) {
+                $existing->update([
+                    ...$data,
+                    'is_deleted' => false,
+                    'is_active'  => $activate,
+                ]);
+
+                return $existing->fresh();
+            }
+
+            return Semester::create([
+                ...$data,
+                'is_active' => $activate,
+            ]);
+        });
+
+        return response()->json(['data' => $semester->load($academicYearRelation)], 201);
     }
 
     public function semester(Request $request, Semester $semester)
@@ -425,18 +640,23 @@ class AdminController extends Controller
         return response()->json(['data' => $semester->fresh('academicYear:id,name,start_year')]);
     }
 
-    public function activateSemester(Semester $semester)
+    public function activateSemester(Semester $semester, AcademicYearService $academicYearService)
     {
         $this->ensureNotDeleted($semester);
 
-        DB::transaction(function () use ($semester) {
+        DB::transaction(function () use ($semester, $academicYearService) {
+            $academicYear = AcademicYear::where('is_deleted', false)->findOrFail($semester->academic_year_id);
+            if (! $academicYear->is_active) {
+                $academicYearService->activate($academicYear);
+            }
+
             Semester::where('is_deleted', false)->update(['is_active' => false]);
             $semester->update(['is_active' => true]);
         });
 
         return response()->json([
-            'data'    => $semester->fresh('academicYear:id,name,start_year'),
-            'message' => 'Semester aktif diperbarui.',
+            'data'    => $semester->fresh('academicYear:id,name,start_year,is_active'),
+            'message' => 'Semester dan tahun ajaran aktif diperbarui.',
         ]);
     }
 
@@ -468,25 +688,151 @@ class AdminController extends Controller
         return Excel::download(new GradesExport(null, $filters), 'rekap_nilai_admin.xlsx');
     }
 
-    private function validatedAssignment(Request $request, ?int $ignoreId = null): array
+    private function validatedAssignments(Request $request, array $ignoreIds = []): array
     {
-        $data = $request->validate([
-            'teacher_id' => ['required', 'exists:teachers,id'], 'subject_id' => ['required', 'exists:subjects,id'],
-            'academic_year_id' => ['required', 'exists:academic_years,id'], 'class_room_id' => ['required', 'exists:class_rooms,id'],
-            'grade_level' => ['required', 'integer', 'in:7,8,9'],
-        ]);
-        $class = ClassRoom::where('is_deleted', false)->findOrFail($data['class_room_id']);
-        abort_unless($class->grade_level === (int) $data['grade_level'] && $class->academic_year_id === (int) $data['academic_year_id'], 422, 'Rombel harus sesuai tingkat dan tahun ajaran penugasan.');
+        $isBatch = $request->has('class_room_ids');
 
-        $duplicate = TeachingAssignment::where('teacher_id', $data['teacher_id'])
+        $data = $request->validate([
+            'teacher_id' => ['required', 'exists:teachers,id'],
+            'subject_id' => ['required', 'exists:subjects,id'],
+            'academic_year_id' => ['required', 'exists:academic_years,id'],
+            'grade_level' => ['required', 'integer', 'in:7,8,9'],
+            'class_room_id' => ['required_without:class_room_ids', 'nullable', 'integer', 'exists:class_rooms,id'],
+            'class_room_ids' => ['required_without:class_room_id', 'array', 'min:1'],
+            'class_room_ids.*' => ['required', 'integer', 'distinct', 'exists:class_rooms,id'],
+        ]);
+
+        $classRoomIds = $isBatch
+            ? array_values(array_unique(array_map('intval', $data['class_room_ids'])))
+            : [(int) $data['class_room_id']];
+
+        $classes = ClassRoom::where('is_deleted', false)
+            ->whereIn('id', $classRoomIds)
+            ->get()
+            ->keyBy('id');
+
+        foreach ($classRoomIds as $classRoomId) {
+            $class = $classes->get($classRoomId);
+            abort_unless($class !== null, 422, 'Rombel tidak ditemukan atau sudah dihapus.');
+            abort_unless(
+                $class->grade_level === (int) $data['grade_level']
+                    && $class->academic_year_id === (int) $data['academic_year_id'],
+                422,
+                "Rombel {$class->name} harus sesuai tingkat dan tahun ajaran penugasan."
+            );
+        }
+
+        $duplicateClassIds = TeachingAssignment::where('teacher_id', $data['teacher_id'])
             ->where('subject_id', $data['subject_id'])
             ->where('academic_year_id', $data['academic_year_id'])
-            ->where('class_room_id', $data['class_room_id'])
-            ->when($ignoreId !== null, fn ($q) => $q->where('id', '!=', $ignoreId))
-            ->exists();
-        abort_if($duplicate, 422, 'Penugasan mengajar dengan kombinasi guru, mapel, tahun ajaran, dan rombel tersebut sudah ada.');
+            ->whereIn('class_room_id', $classRoomIds)
+            ->where('is_deleted', false)
+            ->when($ignoreIds !== [], fn ($q) => $q->whereNotIn('id', $ignoreIds))
+            ->pluck('class_room_id');
 
-        return $data;
+        if ($duplicateClassIds->isNotEmpty()) {
+            $names = $duplicateClassIds
+                ->map(fn ($id) => $classes->get($id)?->name ?? "#{$id}")
+                ->implode(', ');
+            abort(422, "Penugasan mengajar untuk rombel {$names} dengan kombinasi guru, mapel, dan tahun ajaran tersebut sudah ada.");
+        }
+
+        return [
+            'teacher_id' => (int) $data['teacher_id'],
+            'subject_id' => (int) $data['subject_id'],
+            'academic_year_id' => (int) $data['academic_year_id'],
+            'grade_level' => (int) $data['grade_level'],
+            'class_room_ids' => $classRoomIds,
+        ];
+    }
+
+    private function upsertAssignmentWithCourse(array $data, int $classRoomId, Subject $subject): TeachingAssignment
+    {
+        $existing = TeachingAssignment::where('teacher_id', $data['teacher_id'])
+            ->where('subject_id', $data['subject_id'])
+            ->where('academic_year_id', $data['academic_year_id'])
+            ->where('class_room_id', $classRoomId)
+            ->first();
+
+        if ($existing) {
+            $existing->update([
+                'grade_level' => $data['grade_level'],
+                'is_deleted' => false,
+            ]);
+            $assignment = $existing;
+        } else {
+            $assignment = TeachingAssignment::create([
+                'teacher_id' => $data['teacher_id'],
+                'subject_id' => $data['subject_id'],
+                'academic_year_id' => $data['academic_year_id'],
+                'class_room_id' => $classRoomId,
+                'grade_level' => $data['grade_level'],
+            ]);
+        }
+
+        $course = Course::firstOrCreate(
+            ['teaching_assignment_id' => $assignment->id],
+            [
+                'teacher_id' => $assignment->teacher_id,
+                'academic_year_id' => $assignment->academic_year_id,
+                'class_room_id' => $assignment->class_room_id,
+                'name' => $subject->name,
+                'target_grade' => $assignment->grade_level,
+                'is_active' => true,
+                'is_deleted' => false,
+            ]
+        );
+
+        $course->update([
+            'teacher_id' => $assignment->teacher_id,
+            'academic_year_id' => $assignment->academic_year_id,
+            'class_room_id' => $assignment->class_room_id,
+            'name' => $subject->name,
+            'target_grade' => $assignment->grade_level,
+            'is_active' => true,
+            'is_deleted' => false,
+        ]);
+
+        return $assignment;
+    }
+
+    private function fetchAssignmentGroup(int $teacherId, int $subjectId, int $academicYearId, int $gradeLevel)
+    {
+        return TeachingAssignment::where('is_deleted', false)
+            ->where('teacher_id', $teacherId)
+            ->where('subject_id', $subjectId)
+            ->where('academic_year_id', $academicYearId)
+            ->where('grade_level', $gradeLevel)
+            ->with('teacher.user', 'subject', 'academicYear', 'classRoom', 'courses')
+            ->get();
+    }
+
+    private function formatGroupedAssignment(\Illuminate\Support\Collection $group): array
+    {
+        $sorted = $group->sortBy(fn (TeachingAssignment $item) => $item->classRoom?->name ?? '')->values();
+        /** @var TeachingAssignment $primary */
+        $primary = $sorted->first();
+        $classRooms = $sorted->map(fn (TeachingAssignment $item) => $item->classRoom)->filter()->values();
+
+        return [
+            'id' => $primary->id,
+            'ids' => $sorted->pluck('id')->values()->all(),
+            'teacher_id' => $primary->teacher_id,
+            'subject_id' => $primary->subject_id,
+            'academic_year_id' => $primary->academic_year_id,
+            'grade_level' => $primary->grade_level,
+            'class_room_id' => $primary->class_room_id,
+            'class_room_ids' => $sorted->pluck('class_room_id')->values()->all(),
+            'class_room_names' => $classRooms->pluck('name')->implode(', '),
+            'is_deleted' => false,
+            'created_at' => $primary->created_at,
+            'updated_at' => $sorted->max('updated_at'),
+            'teacher' => $primary->teacher,
+            'subject' => $primary->subject,
+            'academic_year' => $primary->academicYear,
+            'class_room' => $primary->classRoom,
+            'class_rooms' => $classRooms->all(),
+        ];
     }
 
     private function ensureNotDeleted(object $model): void

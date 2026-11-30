@@ -126,7 +126,7 @@ class DatabaseSeeder extends Seeder
                 ['username' => $nisn, 'role' => 'student'],
                 [
                     'name' => $name,
-                    'password' => Hash::make(Carbon::parse($birth)->format('Ymd')),
+                    'password' => Hash::make(Carbon::parse($birth)->format('dmY')),
                     'role' => 'student',
                     'must_change_password' => true,
                 ]
@@ -166,7 +166,7 @@ class DatabaseSeeder extends Seeder
                 ['username' => $nisn, 'role' => 'parent'],
                 [
                     'name' => 'Orang Tua '.$name,
-                    'password' => Hash::make(Carbon::parse($birth)->format('Ymd')),
+                    'password' => Hash::make(Carbon::parse($birth)->format('dmY')),
                     'must_change_password' => true,
                     'role' => 'parent',
                 ]

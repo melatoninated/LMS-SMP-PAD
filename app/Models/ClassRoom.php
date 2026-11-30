@@ -12,6 +12,7 @@ class ClassRoom extends Model
         'is_active',
         'academic_year_id',
         'homeroom_teacher_id',
+        'room_name',
         'is_deleted',
     ];
 

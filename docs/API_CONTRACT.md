@@ -73,7 +73,7 @@ All endpoints below require an authenticated `admin`. `DELETE` endpoints perform
 | POST | `/admin/students` | Create student/user | `name`, unique 10-digit `nisn`, `birth_date`, `cohort_year`; optional existing `class_room_id` | `201` `data`: student with user/class |
 | PUT | `/admin/students/{student}` | Update student | `name`, unique 10-digit `nisn`, `birth_date` (`Y-m-d`), `cohort_year`; optional `class_room_id` | `data`: updated student |
 | DELETE | `/admin/students/{student}` | Soft-delete student/user | — | `204` |
-| POST | `/admin/students/{student}/reset-password` | Reset student password | — | `200`; password is birth date formatted `YYYYMMDD` |
+| POST | `/admin/students/{student}/reset-password` | Reset student password | — | `200`; password is birth date formatted `DDMMYYYY` |
 | POST | `/admin/students/import` | Import spreadsheet | multipart `file`: required XLSX, max 10 MB | `201` `{message, imported}`; `422` may include `failures` |
 | GET | `/admin/parents` | List active parent profiles | — | `data`: parent, user, student |
 | POST | `/admin/parents` | Create parent/user | `name`, existing unique `student_id`; optional `phone`, `address` | `201` `data`: parent with user/student |
@@ -92,10 +92,10 @@ All endpoints below require an authenticated `admin`. `DELETE` endpoints perform
 | POST | `/admin/subjects` | Create subject | unique `code` (max 50), unique `name` (max 255) | `201` `data`: subject |
 | PUT | `/admin/subjects/{subject}` | Update subject | unique `code`, unique `name` | `data`: subject |
 | DELETE | `/admin/subjects/{subject}` | Soft-delete subject | — | `204` |
-| GET | `/admin/teaching-assignments` | List assignments | — | `data`: assignment with teacher/user, subject, year, class |
-| POST | `/admin/teaching-assignments` | Create assignment | existing `teacher_id`, `subject_id`, `academic_year_id`, `class_room_id`; `grade_level` 7/8/9 | `201` `data`: assignment |
-| PUT | `/admin/teaching-assignments/{teachingAssignment}` | Update assignment | Same required fields as POST | `data`: assignment |
-| DELETE | `/admin/teaching-assignments/{teachingAssignment}` | Soft-delete assignment | — | `204` |
+| GET | `/admin/teaching-assignments` | List assignments grouped by `(teacher_id, subject_id, academic_year_id, grade_level)` | — | `data`: array of grouped assignments with `ids`, `class_room_ids`, `class_rooms`, `class_room_names` (e.g. `"8A, 8B"`), plus `teacher`, `subject`, `academic_year`, `class_room` |
+| POST | `/admin/teaching-assignments` | Create assignment(s) (auto-creates `Course` per class) | existing `teacher_id`, `subject_id`, `academic_year_id`; `grade_level` 7/8/9; and either `class_room_ids` (non-empty array of existing class IDs) or single `class_room_id` | `201` `data`: grouped assignment object + `meta.created_count` |
+| PUT | `/admin/teaching-assignments/{teachingAssignment}` | Update grouped assignment (syncs classes in the group) | existing `teacher_id`, `subject_id`, `academic_year_id`; `grade_level` 7/8/9; `class_room_ids` (array) or `class_room_id` | `data`: updated grouped assignment |
+| DELETE | `/admin/teaching-assignments/{teachingAssignment}` | Soft-delete all assignments in that group | — | `204` |
 
 For teaching assignments, the selected class must match the submitted grade and academic year; otherwise the controller returns `422`.
 
@@ -167,8 +167,9 @@ All endpoints require an authenticated `teacher`. Course, section, assessment, a
 
 | Method | Endpoint | Purpose | Request fields / constraints | Response |
 | --- | --- | --- | --- | --- |
-| GET | `/teacher/dashboard` | Teacher summary | — | `data`: courses, `need_grading`, alerts |
-| GET | `/teacher/courses` | List owned courses | — | `data`: courses with `students_count` |
+| GET | `/teacher/dashboard` | Teacher summary | — | `data`: grouped `courses` (`class_rooms`, `class_room_names`, `course_classes`, `students_count`), `scheduled_exams` (upcoming/ongoing published exams), active `academic_year`, active `semester`, `need_grading`, `alerts` |
+| GET | `/teacher/exams` | List teacher exams (for "Ujian Terjadwal" & "Kelola Ujian") | Optional query: `status` (`scheduled` default, `upcoming`, `ongoing`, `ended`, `all`), `published_only` (`boolean`) | `data`: array of exams with `title`, `start_at`, `end_at`, `duration_minutes`, `status`, `status_label`, `course_id`, `course_name`, `subject`, `class_room`, `class_rooms`, `class_room_names`, `questions_count` |
+| GET | `/teacher/courses` | List owned courses (grouped by subject/year/grade) | — | `data`: grouped courses (`class_rooms`, `class_room_names`, `course_classes`, `students_count`), plus top-level active `academic_year` & `semester` |
 | POST | `/teacher/courses` | Create course from assignment | Required `teaching_assignment_id` owned by teacher; optional `name`, `description` | `201` `data`: course |
 | GET | `/teacher/courses/{course}` | Course authoring detail | — | `data`: course with sections, materials, assessments, questions/options |
 | PUT | `/teacher/courses/{course}` | Update course | `name`; optional `description`, boolean `is_active` | `data`: course |
@@ -177,7 +178,25 @@ All endpoints require an authenticated `teacher`. Course, section, assessment, a
 | POST | `/teacher/sections/{section}/materials` | Add material | `title`, `type` (`text`, `pdf`, `video`, `audio`, `file`), `target_grade` 7/8/9; optional `body`, `file_path`, `file` | `201` `data`: material |
 | POST | `/teacher/sections/{section}/assessments` | Add assessment | See assessment fields below | `201` `data`: assessment |
 | POST | `/teacher/assessments/{assessment}/questions` | Add question | See question fields below | `201` `data`: question with options |
-| GET | `/teacher/submissions` | List owned-course submissions | — | `data`: submissions with student, assessment/course, answers/questions |
+| GET | `/teacher/submissions` | List owned-course submissions | — | `data`: submissions with student (`gender`, `attendance_number`), assessment/course, answers/questions |
+| POST | `/teacher/submissions/{submission}/grade` | Grade submission (final or draft + rubric) | `score` (0–100), optional `feedback`, `is_draft` (`boolean`), `rubric_scores` (`array` per question) | `data`: submission |
+| GET | `/teacher/courses/{course}/syllabus` | Get CP & ATP for course | — | `data`: `{ course_id, syllabus, learning_objectives }` |
+| PUT | `/teacher/courses/{course}/syllabus` | Upsert CP (Capaian Pembelajaran) | `cp_description`; optional `cp_code`, `phase` | `data`: syllabus |
+| POST | `/teacher/courses/{course}/learning-objectives` | Create ATP item | `code`, `title`; optional `description`, `jp_hours`, `semester_number`, `position`, `status` | `201` `data`: objective |
+| PUT/PATCH | `/teacher/learning-objectives/{learningObjective}` | Update ATP item | Same fields (optional) | `data`: objective |
+| DELETE | `/teacher/learning-objectives/{learningObjective}` | Delete ATP item | — | `204` |
+| GET | `/teacher/classes` | List classes taught with homeroom teacher, room, schedules, next agenda | — | `data`: classes |
+| GET/POST | `/teacher/schedules` | List or create teaching schedule | POST: `course_id`, `day_of_week` (1–7), `start_time`, `end_time`; optional `class_room_id`, `room_name`, `notes` | `data`: schedule(s) |
+| PUT/DELETE | `/teacher/schedules/{teachingSchedule}` | Update or delete teaching schedule | Same fields | `data`: schedule / `204` |
+| GET | `/teacher/schedules/export` | Download teaching schedule Excel | — | `.xlsx` file |
+| GET/POST | `/teacher/classes/{classRoom}/agendas` | List or create class learning agendas | POST: `title`, `scheduled_at`; optional `course_id`, `description`, `agenda_type`, `end_at`, `room_name`, `status` | `data`: agenda(s) |
+| PUT/DELETE | `/teacher/agendas/{classAgenda}` | Update or delete class agenda | Same fields | `data`: agenda / `204` |
+| GET/PUT | `/teacher/courses/{course}/grade-ledger` | Get or batch-save grade ledger (TP 01–03, Kuis CBT 1, STS, predicate, gender, attendance_number) | PUT: `entries[]` (`student_id`, `component_key`, `component_label?`, `score`, `notes?`) | `data`: ledger |
+| GET | `/teacher/courses/{course}/diagnostics` | Module difficulty & troubled modules analytics | — | `data`: `{ materials, assessments, troubled_modules }` |
+| POST | `/teacher/courses/{course}/remind` | Send study/assignment reminder notification to students | Optional `student_ids[]`, `title`, `message` | `message`, `meta.sent_count` |
+| GET | `/teacher/assessments/{assessment}/diagnostics` | Per-question mastery & difficulty analytics | — | `data`: `{ summary, questions[] }` |
+| PATCH/PUT | `/teacher/assessments/{assessment}/publish-grades` | Toggle grade publication to students & parents | `grades_published` (`boolean`) | `data`: assessment, `meta.notified_users` |
+| POST | `/teacher/assessments/{assessment}/remind` | Send reminder notification to students (defaults to unsubmitted) | Optional `student_ids[]`, `message` | `message`, `meta.sent_count` |
 | POST | `/teacher/submissions/{submission}/grade` | Manually grade submission | `score` numeric 0–100 and no greater than total question points; optional `feedback` | `data`: refreshed submission |
 
 Material requests containing `file` must be `multipart/form-data`. A non-text material requires either a validated `file` or `file_path`. A PDF/audio/video upload must match the selected type; generic `file` material can use any type allowed by upload policy.

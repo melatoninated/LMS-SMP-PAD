@@ -69,9 +69,9 @@ class StudentsImport implements ToArray, WithHeadingRow
         DB::transaction(function () use ($validatedRows) {
             foreach ($validatedRows as $row) {
                 $birthDate = Carbon::parse($row['tanggal_lahir']);
-                $user = User::create(['name' => $row['nama'], 'username' => $row['nisn'], 'password' => $birthDate->format('Ymd'), 'role' => 'student', 'must_change_password' => true]);
+                $user = User::create(['name' => $row['nama'], 'username' => $row['nisn'], 'password' => $birthDate->format('dmY'), 'role' => 'student', 'must_change_password' => true]);
                 $student = Student::create(['user_id' => $user->id, 'nisn' => $row['nisn'], 'birth_date' => $birthDate, 'cohort_year' => $row['angkatan'], 'class_room_id' => $row['_class_id']]);
-                $parentUser = User::create(['name' => 'Orang Tua '.$row['nama'], 'username' => $row['nisn'], 'password' => $birthDate->format('Ymd'), 'role' => 'parent', 'must_change_password' => true]);
+                $parentUser = User::create(['name' => 'Orang Tua '.$row['nama'], 'username' => $row['nisn'], 'password' => $birthDate->format('dmY'), 'role' => 'parent', 'must_change_password' => true]);
                 $parent = ParentProfile::create(['user_id' => $parentUser->id, 'student_id' => $student->id]);
                 $parent->students()->attach($student);
                 $this->imported++;

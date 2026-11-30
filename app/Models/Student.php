@@ -10,6 +10,8 @@ class Student extends Model
         'user_id',
         'nisn',
         'birth_date',
+        'gender',
+        'attendance_number',
         'cohort_year',
         'class_room_id',
         'is_active',

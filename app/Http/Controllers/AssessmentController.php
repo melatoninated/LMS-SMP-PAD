@@ -20,7 +20,11 @@ class AssessmentController extends Controller
             'is_exam' => ['nullable', 'boolean'], 'duration_minutes' => ['nullable', 'integer', 'min:1'],
             'maximum_attempt' => ['nullable', 'integer', 'min:1'], 'passing_score' => ['nullable', 'numeric'],
         ]);
-        $section->assessments()->create([...$data, 'is_exam' => $request->boolean('is_exam'), 'maximum_attempt' => $data['maximum_attempt'] ?? 1]);
+        $assessment = $section->assessments()->create([...$data, 'is_exam' => $request->boolean('is_exam'), 'maximum_attempt' => $data['maximum_attempt'] ?? 1]);
+
+        if ($assessment->is_published) {
+            app(\App\Services\NotificationService::class)->notifyNewAssignment($assessment, $request->user());
+        }
 
         return back()->with('status', 'Assessment dibuat.');
     }

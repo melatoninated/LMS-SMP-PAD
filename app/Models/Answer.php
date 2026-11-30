@@ -12,4 +12,14 @@ class Answer extends Model
     {
         return ['is_correct' => 'boolean'];
     }
+
+    public function submission()
+    {
+        return $this->belongsTo(Submission::class);
+    }
+
+    public function question()
+    {
+        return $this->belongsTo(Question::class);
+    }
 }

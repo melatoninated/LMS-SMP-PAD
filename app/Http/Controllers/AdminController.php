@@ -16,6 +16,7 @@ use App\Services\AcademicYearService;
 use App\Services\AuditLogger;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Maatwebsite\Excel\Facades\Excel;
 
@@ -60,15 +61,42 @@ class AdminController extends Controller
             'birth_date' => ['required', 'date'], 'cohort_year' => ['required', 'integer'],
             'class_room_id' => ['nullable', 'exists:class_rooms,id'],
         ]);
-        $user = User::create(['name' => $data['name'], 'username' => $data['nisn'], 'password' => Carbon::parse($data['birth_date'])->format('Ymd'), 'role' => 'student', 'must_change_password' => true]);
-        Student::create([...$data, 'user_id' => $user->id]);
 
-        return back()->with('status', 'Siswa berhasil ditambahkan.');
+        DB::transaction(function () use ($data) {
+            $name = $data['name'];
+            $defaultPassword = Carbon::parse($data['birth_date'])->format('dmY');
+
+            $user = User::create([
+                'name' => $name,
+                'username' => $data['nisn'],
+                'password' => $defaultPassword,
+                'role' => 'student',
+                'must_change_password' => true,
+            ]);
+            unset($data['name']);
+
+            $student = Student::create($data + ['user_id' => $user->id]);
+
+            $parentUser = User::create([
+                'name' => 'Orang Tua '.$name,
+                'username' => $data['nisn'],
+                'password' => $defaultPassword,
+                'role' => 'parent',
+                'must_change_password' => true,
+            ]);
+            $parent = ParentProfile::create([
+                'user_id' => $parentUser->id,
+                'student_id' => $student->id,
+            ]);
+            $parent->students()->attach($student);
+        });
+
+        return back()->with('status', 'Siswa dan akun orang tua berhasil ditambahkan.');
     }
 
     public function resetStudentPassword(Student $student)
     {
-        $student->user->update(['password' => $student->birth_date->format('Ymd'), 'must_change_password' => true]);
+        $student->user->update(['password' => $student->birth_date->format('dmY'), 'must_change_password' => true]);
         app(AuditLogger::class)->log('student_password_reset', ['module' => 'user_management', 'description' => 'Mereset sandi siswa '.$student->user->name, 'entity' => $student]);
 
         return back()->with('status', 'Password siswa direset ke tanggal lahir.');
