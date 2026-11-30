@@ -15,6 +15,7 @@ class Submission extends Model
     {
         return [
             'submitted_at' => 'datetime',
+            'score' => 'float',
             'is_draft_grade' => 'boolean',
             'rubric_scores' => 'array',
         ];

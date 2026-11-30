@@ -40,6 +40,7 @@ class GradesExport implements FromCollection, WithHeadings
             ->get()
             ->map(function (Submission $submission) use ($service) {
                 $row = $service->formatRow($submission);
+                $isDraft = $row['is_draft_grade'];
 
                 return [
                     $row['student_name'],
@@ -49,9 +50,9 @@ class GradesExport implements FromCollection, WithHeadings
                     $row['course_name'],
                     $row['teacher_name'],
                     $row['assessment_title'],
-                    $row['score'] ?? '-',
+                    $isDraft ? '-' : ($row['score'] ?? '-'),
                     $row['kktp'] ?? '-',
-                    match ($row['kktp_status']) {
+                    $isDraft ? 'Draf (belum final)' : match ($row['kktp_status']) {
                         'tuntas' => 'Tuntas',
                         'belum_tuntas' => 'Belum Tuntas',
                         'tidak_ada_kktp' => 'Tidak Ada KKTP',

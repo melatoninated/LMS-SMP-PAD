@@ -6,6 +6,8 @@ use App\Models\Assessment;
 use App\Models\Course;
 use App\Models\NotificationLog;
 use App\Models\Student;
+use App\Models\Submission;
+use App\Models\Teacher;
 use App\Models\User;
 use App\Models\UserNotification;
 use Illuminate\Support\Collection;
@@ -46,7 +48,7 @@ class NotificationService
         }
 
         $actor = $triggeredBy ?? Auth::user();
-        $students = $this->resolveTargetStudents($course);
+        $students = $this->resolveTargetStudents($course, $assessment);
 
         if ($students->isEmpty()) {
             return $stats;
@@ -178,12 +180,22 @@ class NotificationService
     /**
      * @return Collection<int, Student>
      */
-    private function resolveTargetStudents(Course $course): Collection
+    private function resolveTargetStudents(Course $course, ?Assessment $assessment = null): Collection
     {
         $activeYear = $this->academicYears->active();
 
         if ($course->academic_year_id !== null && $activeYear && $course->academic_year_id !== $activeYear->id) {
             return collect();
+        }
+
+        if ($assessment !== null && $course->class_room_id !== null) {
+            // Grouped (multi-rombel) content: notify every rombel listed in target_classes.
+            $groups = app(CourseGroupService::class);
+
+            return $groups->audienceStudents($course, $groups->assessmentTargets($assessment))
+                ->filter(fn (Student $student) => $student->is_active && ! $student->is_graduated
+                    && $student->user && $student->user->is_active && ! $student->user->is_deleted)
+                ->values();
         }
 
         $query = Student::query()
@@ -205,6 +217,154 @@ class NotificationService
             ->values();
     }
 
+    /**
+     * Notifikasi ke guru pengampu ketika siswa mengumpulkan asesmen.
+     *
+     * Untuk mencegah spam, notifikasi yang belum dibaca untuk asesmen yang sama
+     * diperbarui (jumlah pengumpulan bertambah) alih-alih membuat baris baru.
+     */
+    public function notifyTeacherSubmission(Submission $submission, Assessment $assessment): void
+    {
+        try {
+            $assessment->loadMissing('section.course.teacher.user');
+            $course = $assessment->section?->course;
+            $teacherUser = $course?->teacher?->user;
+
+            if (! $course || ! $teacherUser || ! $teacherUser->is_active || $teacherUser->is_deleted) {
+                return;
+            }
+
+            $submission->loadMissing('student.user');
+            $studentName = $submission->student?->user?->name ?? 'Siswa';
+            $needsGrading = $submission->score === null;
+            $href = $needsGrading
+                ? "/guru/mata-pelajaran/{$course->id}/asesmen/{$assessment->id}/nilai/{$submission->id}"
+                : "/guru/mata-pelajaran/{$course->id}/asesmen/{$assessment->id}/pengumpulan";
+
+            $existing = UserNotification::query()
+                ->where('user_id', $teacherUser->id)
+                ->where('type', UserNotification::TYPE_SUBMISSION_RECEIVED)
+                ->where('entity_type', 'assessment')
+                ->where('entity_id', $assessment->id)
+                ->where('is_read', false)
+                ->latest('id')
+                ->first();
+
+            $previous = is_array($existing?->data) ? $existing->data : [];
+            $count = (int) ($previous['submissions_count'] ?? 0) + 1;
+            $pending = (int) ($previous['pending_grading_count'] ?? 0) + ($needsGrading ? 1 : 0);
+
+            $title = 'Pengumpulan Baru: '.$assessment->title;
+            $message = $count === 1
+                ? "{$studentName} mengumpulkan \"{$assessment->title}\" ({$course->name})."
+                : "{$studentName} dan ".($count - 1)." siswa lain mengumpulkan \"{$assessment->title}\" ({$course->name}).";
+            if ($pending > 0) {
+                $message .= " {$pending} pengumpulan menunggu penilaian.";
+            }
+
+            $payload = [
+                'href' => $pending > 0 && $count > 1
+                    ? "/guru/mata-pelajaran/{$course->id}/asesmen/{$assessment->id}/pengumpulan"
+                    : $href,
+                'assessment_id' => $assessment->id,
+                'assessment_title' => $assessment->title,
+                'course_id' => $course->id,
+                'course_name' => $course->name,
+                'submission_id' => $submission->id,
+                'student_id' => $submission->student_id,
+                'student_name' => $studentName,
+                'needs_grading' => $needsGrading,
+                'submissions_count' => $count,
+                'pending_grading_count' => $pending,
+            ];
+
+            if ($existing) {
+                $existing->update(['title' => $title, 'message' => $message, 'data' => $payload]);
+                $notification = $existing;
+            } else {
+                $notification = UserNotification::create([
+                    'user_id' => $teacherUser->id,
+                    'type' => UserNotification::TYPE_SUBMISSION_RECEIVED,
+                    'title' => $title,
+                    'message' => $message,
+                    'data' => $payload,
+                    'entity_type' => 'assessment',
+                    'entity_id' => $assessment->id,
+                    'is_read' => false,
+                ]);
+            }
+
+            NotificationLog::create([
+                'notification_id' => $notification->id,
+                'user_id' => $teacherUser->id,
+                'triggered_by_user_id' => $submission->student?->user_id,
+                'channel' => NotificationLog::CHANNEL_IN_APP,
+                'event' => UserNotification::TYPE_SUBMISSION_RECEIVED,
+                'status' => NotificationLog::STATUS_SENT,
+                'title' => $title,
+                'message' => $message,
+                'entity_type' => 'assessment',
+                'entity_id' => $assessment->id,
+                'meta' => ['submission_id' => $submission->id, 'student_id' => $submission->student_id],
+                'sent_at' => now(),
+                'created_at' => now(),
+            ]);
+        } catch (Throwable $e) {
+            report($e);
+        }
+    }
+
+    /**
+     * Notifikasi ke guru ketika admin menugaskan mata pelajaran/rombel.
+     *
+     * @param  array<int, string>  $classNames
+     */
+    public function notifyTeacherAssignment(Teacher $teacher, string $subjectName, array $classNames, ?User $triggeredBy = null): void
+    {
+        try {
+            $teacherUser = $teacher->loadMissing('user')->user;
+            if (! $teacherUser || ! $teacherUser->is_active || $teacherUser->is_deleted) {
+                return;
+            }
+
+            $classes = implode(', ', array_filter($classNames));
+            $title = 'Penugasan Mengajar: '.$subjectName;
+            $message = "Anda ditugaskan mengajar {$subjectName}".($classes !== '' ? " untuk rombel {$classes}" : '').'.';
+
+            $notification = UserNotification::create([
+                'user_id' => $teacherUser->id,
+                'type' => UserNotification::TYPE_TEACHING_ASSIGNMENT,
+                'title' => $title,
+                'message' => $message,
+                'data' => [
+                    'href' => '/guru/mata-pelajaran',
+                    'subject_name' => $subjectName,
+                    'class_names' => array_values($classNames),
+                ],
+                'entity_type' => 'teacher',
+                'entity_id' => $teacher->id,
+                'is_read' => false,
+            ]);
+
+            NotificationLog::create([
+                'notification_id' => $notification->id,
+                'user_id' => $teacherUser->id,
+                'triggered_by_user_id' => ($triggeredBy ?? Auth::user())?->id,
+                'channel' => NotificationLog::CHANNEL_IN_APP,
+                'event' => UserNotification::TYPE_TEACHING_ASSIGNMENT,
+                'status' => NotificationLog::STATUS_SENT,
+                'title' => $title,
+                'message' => $message,
+                'entity_type' => 'teacher',
+                'entity_id' => $teacher->id,
+                'sent_at' => now(),
+                'created_at' => now(),
+            ]);
+        } catch (Throwable $e) {
+            report($e);
+        }
+    }
+
     public function formatNotification(UserNotification $notification): array
     {
         return [
@@ -215,6 +375,7 @@ class NotificationService
             'data' => $notification->data,
             'entity_type' => $notification->entity_type,
             'entity_id' => $notification->entity_id,
+            'href' => is_array($notification->data) ? ($notification->data['href'] ?? null) : null,
             'is_read' => (bool) $notification->is_read,
             'read_at' => $notification->read_at?->toIso8601String(),
             'created_at' => $notification->created_at?->toIso8601String(),

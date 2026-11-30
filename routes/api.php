@@ -64,6 +64,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::middleware(['force.password', 'role:teacher'])->prefix('teacher')->group(function () {
         Route::get('dashboard', [TeacherController::class, 'dashboard']);
         Route::get('exams', [TeacherController::class, 'exams']);
+        Route::get('academic-years', [TeacherController::class, 'academicYears']);
+        Route::get('activities', [TeacherController::class, 'activities']);
         Route::get('courses', [TeacherController::class, 'courses']);
         Route::post('courses', [TeacherController::class, 'storeCourse']);
         Route::get('courses/{course}', [TeacherController::class, 'showCourse']);
@@ -108,6 +110,7 @@ Route::middleware('auth:sanctum')->group(function () {
 
         // Buku Nilai Ledger, Diagnostik, Publikasi Nilai, & Pengingat Siswa
         Route::get('courses/{course}/grade-ledger', [TeacherFeatureController::class, 'gradeLedger']);
+        Route::get('courses/{course}/grade-ledger/export', [TeacherFeatureController::class, 'exportGradeLedger']);
         Route::put('courses/{course}/grade-ledger', [TeacherFeatureController::class, 'saveGradeLedger']);
         Route::get('courses/{course}/diagnostics', [TeacherFeatureController::class, 'courseDiagnostics']);
         Route::post('courses/{course}/remind', [TeacherFeatureController::class, 'remindCourseStudents']);

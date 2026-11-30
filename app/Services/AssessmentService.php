@@ -7,6 +7,7 @@ use App\Models\Assessment;
 use App\Models\AssessmentDraft;
 use App\Models\Course;
 use App\Models\ExamSession;
+use App\Models\Material;
 use App\Models\Question;
 use App\Models\QuestionOption;
 use App\Models\Student;
@@ -30,34 +31,62 @@ class AssessmentService
         return $grade !== null && $course->target_grade <= $grade;
     }
 
+    /**
+     * Course (the owner course or a sibling rombel course of the same group)
+     * through which the student sees the assessment. Null when not visible.
+     */
+    public function studentViewerCourseForAssessment(Student $student, Assessment $assessment): ?Course
+    {
+        $course = $assessment->section?->course;
+        if (! $course) {
+            return null;
+        }
+
+        $groups = app(CourseGroupService::class);
+
+        return $groups->viewerCourseForStudent($student, $course, $groups->assessmentTargets($assessment));
+    }
+
+    public function canStudentViewMaterial(Student $student, Material $material): bool
+    {
+        $groups = app(CourseGroupService::class);
+        $course = $material->section?->course;
+
+        if (! $course || ! $groups->materialIsPublished($material)) {
+            return false;
+        }
+
+        return $groups->viewerCourseForStudent($student, $course, $groups->materialTargets($material)) !== null;
+    }
+
     public function canStudentAccess(Student $student, Assessment $assessment): bool
     {
         if (! $assessment->is_published) {
             return false;
         }
 
-        $course = $assessment->section->course;
-        $years = app(AcademicYearService::class);
-        $activeYear = $years->active();
-        if (! $this->canStudentViewCourse($student, $course)) return false;
-
         // New courses are bound to a specific rombel and academic year. A
         // historical course remains readable only if the student was enrolled
-        // in that rombel for the course year.
-        return true;
+        // in that rombel for the course year. Grouped (multi-rombel) content
+        // is visible through the student's own sibling course (target_classes).
+        return $this->studentViewerCourseForAssessment($student, $assessment) !== null;
     }
 
     public function canStudentAttempt(Student $student, Assessment $assessment): bool
     {
-        if (! $this->canStudentAccess($student, $assessment)) {
+        if (! $assessment->is_published) {
             return false;
         }
 
-        $course = $assessment->section->course;
+        $viewer = $this->studentViewerCourseForAssessment($student, $assessment);
+        if ($viewer === null) {
+            return false;
+        }
+
         $activeYear = app(AcademicYearService::class)->active();
-        if ($course->academic_year_id !== null) {
-            return $course->academic_year_id === $activeYear?->id
-                && $course->class_room_id === $student->class_room_id;
+        if ($viewer->academic_year_id !== null) {
+            return $viewer->academic_year_id === $activeYear?->id
+                && $viewer->class_room_id === $student->class_room_id;
         }
 
         return $assessment->target_grade === app(AcademicYearService::class)->studentExpectedGrade($student);
@@ -291,29 +320,72 @@ class AssessmentService
                 'entity' => $assessment,
             ]);
 
-            return $submission->fresh();
+            $fresh = $submission->fresh();
+
+            DB::afterCommit(function () use ($fresh, $assessment) {
+                app(NotificationService::class)->notifyTeacherSubmission($fresh, $assessment);
+            });
+
+            return $fresh;
         });
     }
 
     /**
-     * Memberikan nilai secara manual kepada submission.
+     * Memberikan nilai secara manual (final atau draf) kepada submission.
+     *
+     * - Skor per soal dari rubric_scores disinkronkan ke answers.points_awarded.
+     * - Draf: is_draft_grade = true, status "graded" diturunkan kembali ke
+     *   "submitted", dan baris tabel grades ditandai "draft".
+     * - Final: status "graded", is_draft_grade = false, grades.status = "final".
      */
     public function manualGrade(
         Submission $submission,
         float $score,
-        ?string $feedback
+        ?string $feedback,
+        ?array $rubricScores = null,
+        bool $isDraft = false
     ): void {
-        DB::transaction(function () use ($submission, $score, $feedback) {
-            $submission->update([
+        DB::transaction(function () use ($submission, $score, $feedback, $rubricScores, $isDraft) {
+            $attributes = [
                 'score' => $score,
                 'feedback' => $feedback,
-                'status' => 'graded',
-            ]);
+                'is_draft_grade' => $isDraft,
+            ];
+
+            if ($rubricScores !== null) {
+                $attributes['rubric_scores'] = $rubricScores;
+            }
+
+            if (! $isDraft) {
+                $attributes['status'] = 'graded';
+            } elseif ($submission->status === 'graded') {
+                $attributes['status'] = 'submitted';
+            }
+
+            $submission->update($attributes);
+
+            $this->syncRubricScoresToAnswers($submission, $rubricScores ?? []);
+
+            $teacherId = Auth::user()?->teacher?->id;
+
+            if ($isDraft) {
+                DB::table('grades')
+                    ->where('submission_id', $submission->id)
+                    ->update([
+                        'teacher_id' => $teacherId,
+                        'score' => $score,
+                        'feedback' => $feedback,
+                        'status' => 'draft',
+                        'updated_at' => now(),
+                    ]);
+
+                return;
+            }
 
             DB::table('grades')->updateOrInsert(
                 ['submission_id' => $submission->id],
                 [
-                    'teacher_id' => Auth::user()->teacher->id,
+                    'teacher_id' => $teacherId,
                     'score' => $score,
                     'feedback' => $feedback,
                     'status' => 'final',
@@ -323,5 +395,40 @@ class AssessmentService
                 ]
             );
         });
+    }
+
+    /**
+     * @param  array<int, array{question_id?: int|null, score?: float|int|null}>  $rubricScores
+     */
+    private function syncRubricScoresToAnswers(Submission $submission, array $rubricScores): void
+    {
+        $questions = $submission->assessment->questions()->get()->keyBy('id');
+        $answers = $submission->answers()->get()->keyBy('question_id');
+
+        foreach ($rubricScores as $item) {
+            $questionId = isset($item['question_id']) ? (int) $item['question_id'] : null;
+            if (! $questionId || ! array_key_exists('score', $item) || $item['score'] === null) {
+                continue;
+            }
+
+            $question = $questions->get($questionId);
+            if (! $question) {
+                continue;
+            }
+
+            $points = max(0.0, min((float) $item['score'], (float) $question->points));
+            $answer = $answers->get($questionId);
+
+            $values = ['points_awarded' => $points];
+
+            if ($answer) {
+                $answer->update($values);
+            } else {
+                Answer::create($values + [
+                    'submission_id' => $submission->id,
+                    'question_id' => $questionId,
+                ]);
+            }
+        }
     }
 }

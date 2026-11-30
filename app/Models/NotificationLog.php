@@ -22,6 +22,10 @@ class NotificationLog extends Model
 
     public const EVENTS = [
         UserNotification::TYPE_NEW_ASSIGNMENT => 'Tugas Baru',
+        UserNotification::TYPE_ASSIGNMENT_REMINDER => 'Pengingat Tugas',
+        UserNotification::TYPE_GRADES_PUBLISHED => 'Nilai Dipublikasikan',
+        UserNotification::TYPE_SUBMISSION_RECEIVED => 'Pengumpulan Baru',
+        UserNotification::TYPE_TEACHING_ASSIGNMENT => 'Penugasan Mengajar',
     ];
 
     public $timestamps = false;

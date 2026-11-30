@@ -20,6 +20,7 @@ use App\Models\User;
 use App\Services\AcademicYearService;
 use App\Services\ActivityReportService;
 use App\Services\GradeReportService;
+use App\Services\NotificationService;
 use App\Services\StudentUpdateService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -439,6 +440,8 @@ class AdminController extends Controller
             $validated['grade_level']
         );
 
+        $this->notifyAssignedTeacher($validated, $request);
+
         return response()->json([
             'data' => $this->formatGroupedAssignment($group),
             'meta' => ['created_count' => count($validated['class_room_ids'])],
@@ -686,6 +689,19 @@ class AdminController extends Controller
         $filters = $reports->validateFilters($request, true);
 
         return Excel::download(new GradesExport(null, $filters), 'rekap_nilai_admin.xlsx');
+    }
+
+    private function notifyAssignedTeacher(array $validated, Request $request): void
+    {
+        $teacher = Teacher::find($validated['teacher_id']);
+        if (! $teacher) {
+            return;
+        }
+
+        $subjectName = Subject::find($validated['subject_id'])?->name ?? 'Mata Pelajaran';
+        $classNames = ClassRoom::whereIn('id', $validated['class_room_ids'])->orderBy('name')->pluck('name')->all();
+
+        app(NotificationService::class)->notifyTeacherAssignment($teacher, $subjectName, $classNames, $request->user());
     }
 
     private function validatedAssignments(Request $request, array $ignoreIds = []): array

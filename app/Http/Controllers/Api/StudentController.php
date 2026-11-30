@@ -13,13 +13,16 @@ use App\Models\Course;
 use App\Models\ExamSession;
 use App\Models\Material;
 use App\Models\ProfilingQuestion;
+use App\Models\Section;
 use App\Models\Semester;
 use App\Models\Submission;
 use App\Services\AcademicYearService;
 use App\Services\AssessmentService;
 use App\Services\AuditLogger;
+use App\Services\CourseGroupService;
 use App\Services\ExamService;
 use App\Services\GradeReportService;
+use App\Support\SchemaColumns;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -105,9 +108,8 @@ class StudentController extends Controller
             'teacher:id,user_id',
             'teacher.user:id,name',
             'classRoom:id,name,grade_level',
-            'sections.materials',
-            'sections.assessments' => fn ($query) => $query->where('is_published', true),
         ]);
+        $this->attachVisibleSections($course);
         $completedMaterialIds = DB::table('material_progress')
             ->where('student_id', $student->id)
             ->pluck('material_id')
@@ -149,7 +151,7 @@ class StudentController extends Controller
             ->latest('submitted_at')
             ->latest('id')
             ->get()
-            ->map(fn (Submission $submission) => $reports->formatRow($submission));
+            ->map(fn (Submission $submission) => $reports->formatRowForStudent($submission));
 
         return response()->json(['data' => $submissions]);
     }
@@ -175,12 +177,13 @@ class StudentController extends Controller
             'answers.question.options',
         ]);
 
-        $row = $reports->formatRow($submission);
+        $row = $reports->formatRowForStudent($submission);
+        $gradeVisible = $row['grade_visible'];
         $showExplanation = (bool) ($submission->assessment?->getAttribute('show_explanation_after_submission') ?? false);
 
         $answers = $submission->answers
             ->sortBy(fn (Answer $answer) => $answer->question?->position ?? $answer->id)
-            ->map(function (Answer $answer) use ($showExplanation) {
+            ->map(function (Answer $answer) use ($showExplanation, $gradeVisible) {
                 $question = $answer->question;
                 $selectedOption = null;
                 if ($question && $question->type === 'multiple_choice' && $answer->answer_text !== null) {
@@ -197,8 +200,8 @@ class StudentController extends Controller
                     'selected_option_text' => $selectedOption?->option_text,
                     'file_path' => $answer->file_path,
                     'file_url' => $this->resolvePublicFileUrl($answer->file_path),
-                    'is_correct' => $answer->is_correct,
-                    'points_awarded' => $answer->points_awarded !== null ? (float) $answer->points_awarded : null,
+                    'is_correct' => $gradeVisible ? $answer->is_correct : null,
+                    'points_awarded' => $gradeVisible && $answer->points_awarded !== null ? (float) $answer->points_awarded : null,
                 ];
 
                 if ($showExplanation && $question && $question->getAttribute('explanation') !== null) {
@@ -234,7 +237,7 @@ class StudentController extends Controller
             ->latest('submitted_at')
             ->latest('id')
             ->get()
-            ->map(fn (Submission $submission) => $reports->formatRow($submission))
+            ->map(fn (Submission $submission) => $reports->formatRowForStudent($submission))
             ->when(! empty($filters['academic_year_id']), fn ($c) => $c->where('academic_year_id', (int) $filters['academic_year_id']))
             ->when(! empty($filters['subject_id']), fn ($c) => $c->where('subject_id', (int) $filters['subject_id']))
             ->values();
@@ -366,11 +369,13 @@ class StudentController extends Controller
         }
 
         if (empty($filters['type']) || $filters['type'] === 'assessment') {
+            $reports = app(GradeReportService::class);
             Submission::with('assessment.section.course')
                 ->where('student_id', $student->id)
                 ->latest('submitted_at')
                 ->get()
-                ->each(function (Submission $submission) use ($activities) {
+                ->each(function (Submission $submission) use ($activities, $reports) {
+                    $gradeVisible = $reports->isGradeVisibleToStudent($submission);
                     $timestamp = $submission->submitted_at ?? $submission->created_at;
                     $assessment = $submission->assessment;
                     $course = $assessment?->section?->course;
@@ -383,8 +388,9 @@ class StudentController extends Controller
                         'course_id' => $course?->id,
                         'assessment_id' => $assessment?->id,
                         'submission_id' => $submission->id,
-                        'score' => $submission->score !== null ? (float) $submission->score : null,
-                        'status' => $submission->status,
+                        'score' => $gradeVisible && $submission->score !== null ? (float) $submission->score : null,
+                        'status' => ! $gradeVisible && $submission->status === 'graded' ? 'submitted' : $submission->status,
+                        'grade_visible' => $gradeVisible,
                         'occurred_at' => $timestamp?->toIso8601String(),
                         'date' => $timestamp?->toDateString(),
                         'time' => $timestamp?->format('H:i:s'),
@@ -445,7 +451,7 @@ class StudentController extends Controller
     ) {
         $student = $request->user()->student;
 
-        abort_unless(app(AssessmentService::class)->canStudentViewCourse($student, $material->section->course), 403);
+        abort_unless(app(AssessmentService::class)->canStudentViewMaterial($student, $material), 403);
 
         DB::table('material_progress')->updateOrInsert(
             [
@@ -466,7 +472,7 @@ class StudentController extends Controller
     {
         $student = $request->user()->student;
 
-        abort_unless(app(AssessmentService::class)->canStudentViewCourse($student, $material->section->course), 403);
+        abort_unless(app(AssessmentService::class)->canStudentViewMaterial($student, $material), 403);
 
         $filePath = $material->file_path;
         abort_if(empty($filePath), 404, 'File materi tidak tersedia.');
@@ -518,6 +524,8 @@ class StudentController extends Controller
             $question->makeHidden($hidden);
             $question->options->makeHidden('is_correct');
         }
+
+        $this->applyShuffle($assessment, $student->id);
 
         $canAttempt = $service->canStudentAttempt($student, $assessment);
         $isPreview = $request->boolean('preview');
@@ -704,18 +712,16 @@ class StudentController extends Controller
 
     private function attachCourseProgressSummary(Collection $courses, int $studentId): void
     {
-        $courseIds = $courses->pluck('id')->all();
-        if (empty($courseIds)) {
+        if ($courses->isEmpty()) {
             return;
         }
 
-        $materialRows = DB::table('materials')
-            ->join('sections', 'sections.id', '=', 'materials.section_id')
-            ->whereIn('sections.course_id', $courseIds)
-            ->select('sections.course_id', 'materials.id as material_id')
-            ->get();
+        $groups = app(CourseGroupService::class);
+        $materialIdsByCourse = $courses->mapWithKeys(
+            fn (Course $course) => [$course->id => $groups->visibleMaterials($course)->keys()]
+        );
 
-        $allMaterialIds = $materialRows->pluck('material_id')->all();
+        $allMaterialIds = $materialIdsByCourse->flatten()->unique()->values()->all();
         $completedLookup = empty($allMaterialIds)
             ? []
             : array_flip(
@@ -726,17 +732,97 @@ class StudentController extends Controller
                     ->all()
             );
 
-        $grouped = $materialRows->groupBy('course_id');
-
         foreach ($courses as $course) {
-            $rows = $grouped->get($course->id, collect());
-            $total = $rows->count();
-            $completed = $rows->filter(fn (object $row) => isset($completedLookup[$row->material_id]))->count();
+            $ids = $materialIdsByCourse->get($course->id, collect());
+            $total = $ids->count();
+            $completed = $ids->filter(fn ($id) => isset($completedLookup[$id]))->count();
 
             $course->setAttribute('materials_count', $total);
             $course->setAttribute('completed_materials_count', $completed);
             $course->setAttribute('progress_percent', $total === 0 ? 0 : round($completed / $total * 100, 2));
         }
+    }
+
+    /**
+     * Load the sections visible in a student's course: own sections plus
+     * sections of sibling rombel courses (grouped content) whose materials /
+     * assessments target this rombel. Draft materials and unpublished
+     * assessments are excluded.
+     */
+    private function attachVisibleSections(Course $course): void
+    {
+        $groups = app(CourseGroupService::class);
+        $siblings = $groups->siblings($course);
+        $materialsPublishedColumn = SchemaColumns::has('materials', 'is_published');
+
+        $sections = Section::query()
+            ->whereIn('course_id', $siblings->pluck('id'))
+            ->with([
+                'course.classRoom',
+                'course.teachingAssignment',
+                'materials' => fn ($q) => $materialsPublishedColumn ? $q->where('is_published', true) : $q,
+                'assessments' => fn ($q) => $q->where('is_published', true),
+            ])
+            ->orderBy('position')
+            ->orderBy('id')
+            ->get();
+
+        $visible = $sections
+            ->map(function (Section $section) use ($groups, $course) {
+                $owner = $section->course;
+                $section->setRelation('materials', $section->materials
+                    ->filter(fn (Material $m) => $groups->isVisibleInCourse($owner, $groups->materialTargets($m), $course))
+                    ->values());
+                $section->setRelation('assessments', $section->assessments
+                    ->filter(fn (Assessment $a) => $groups->isVisibleInCourse($owner, $groups->assessmentTargets($a), $course))
+                    ->values());
+                $section->unsetRelation('course');
+
+                return $section;
+            })
+            ->filter(fn (Section $section) => $section->course_id === $course->id
+                || $section->materials->isNotEmpty()
+                || $section->assessments->isNotEmpty())
+            ->sortBy([
+                fn (Section $a, Section $b) => ($a->course_id === $course->id ? 0 : 1) <=> ($b->course_id === $course->id ? 0 : 1),
+                fn (Section $a, Section $b) => [$a->position, $a->id] <=> [$b->position, $b->id],
+            ])
+            ->values();
+
+        $course->setRelation('sections', $visible);
+    }
+
+    /**
+     * Shuffle question / option order deterministically per student when the
+     * teacher enabled shuffle_questions / shuffle_options.
+     */
+    private function applyShuffle(Assessment $assessment, int $studentId): void
+    {
+        $shuffleQuestions = (bool) ($assessment->getAttribute('shuffle_questions') ?? false);
+        $shuffleOptions = (bool) ($assessment->getAttribute('shuffle_options') ?? false);
+
+        if (! $shuffleQuestions && ! $shuffleOptions) {
+            return;
+        }
+
+        $seed = "{$assessment->id}-{$studentId}";
+
+        if ($shuffleOptions) {
+            foreach ($assessment->questions as $question) {
+                $question->setRelation('options', $this->seededShuffle($question->options, "{$seed}-{$question->id}"));
+            }
+        }
+
+        if ($shuffleQuestions) {
+            $assessment->setRelation('questions', $this->seededShuffle($assessment->questions, $seed));
+        }
+    }
+
+    private function seededShuffle(Collection $items, string $seed): Collection
+    {
+        return $items
+            ->sortBy(fn ($item) => crc32($seed.'-'.$item->getKey()))
+            ->values();
     }
 
     private function formatActiveSemester(?Semester $semester): ?array

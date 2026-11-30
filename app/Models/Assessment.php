@@ -12,6 +12,7 @@ class Assessment extends Model
         'allow_late_submission', 'late_penalty_per_day',
         'duration_minutes', 'start_at', 'end_at', 'maximum_attempt', 'passing_score',
         'grades_published', 'grades_published_at',
+        'target_classes', 'show_explanation_after_submission', 'shuffle_questions', 'shuffle_options',
     ];
 
     protected function casts(): array
@@ -20,8 +21,12 @@ class Assessment extends Model
             'is_exam' => 'boolean', 'is_published' => 'boolean',
             'require_fullscreen' => 'boolean', 'anti_copy_paste' => 'boolean',
             'allow_late_submission' => 'boolean', 'late_penalty_per_day' => 'float',
+            'passing_score' => 'float',
             'grades_published' => 'boolean', 'grades_published_at' => 'datetime',
             'start_at' => 'datetime', 'end_at' => 'datetime',
+            'target_classes' => 'array',
+            'show_explanation_after_submission' => 'boolean',
+            'shuffle_questions' => 'boolean', 'shuffle_options' => 'boolean',
         ];
     }
 

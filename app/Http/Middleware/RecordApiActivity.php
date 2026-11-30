@@ -5,8 +5,10 @@ namespace App\Http\Middleware;
 use App\Models\AcademicYear;
 use App\Models\Assessment;
 use App\Models\AuditLog;
+use App\Models\ClassAgenda;
 use App\Models\ClassRoom;
 use App\Models\Course;
+use App\Models\LearningObjective;
 use App\Models\Material;
 use App\Models\ParentProfile;
 use App\Models\Question;
@@ -17,6 +19,7 @@ use App\Models\Subject;
 use App\Models\Submission;
 use App\Models\Teacher;
 use App\Models\TeachingAssignment;
+use App\Models\TeachingSchedule;
 use App\Services\AuditLogger;
 use Closure;
 use Illuminate\Database\Eloquent\Model;
@@ -90,6 +93,23 @@ class RecordApiActivity
         'TeacherController@destroyQuestion' => ['module' => 'assessment', 'noun' => 'soal', 'event' => 'question'],
         'TeacherController@grade' => ['module' => 'assessment', 'noun' => null, 'event' => 'submission_graded', 'verb' => 'Menilai pengumpulan'],
         'TeacherController@exportGrades' => ['module' => 'report', 'noun' => null, 'event' => 'grades_exported', 'verb' => 'Mengekspor rekap nilai', 'get' => true],
+        // Teacher – portal features (TeacherFeatureController)
+        'TeacherFeatureController@upsertSyllabus' => ['module' => 'learning', 'noun' => 'CP/silabus course', 'event' => 'syllabus_saved', 'verb' => 'Menyimpan'],
+        'TeacherFeatureController@storeLearningObjective' => ['module' => 'learning', 'noun' => 'ATP', 'event' => 'learning_objective', 'model' => LearningObjective::class],
+        'TeacherFeatureController@updateLearningObjective' => ['module' => 'learning', 'noun' => 'ATP', 'event' => 'learning_objective'],
+        'TeacherFeatureController@destroyLearningObjective' => ['module' => 'learning', 'noun' => 'ATP', 'event' => 'learning_objective'],
+        'TeacherFeatureController@storeSchedule' => ['module' => 'learning', 'noun' => 'jadwal mengajar', 'event' => 'teaching_schedule', 'model' => TeachingSchedule::class],
+        'TeacherFeatureController@updateSchedule' => ['module' => 'learning', 'noun' => 'jadwal mengajar', 'event' => 'teaching_schedule'],
+        'TeacherFeatureController@destroySchedule' => ['module' => 'learning', 'noun' => 'jadwal mengajar', 'event' => 'teaching_schedule'],
+        'TeacherFeatureController@exportSchedules' => ['module' => 'report', 'noun' => null, 'event' => 'schedules_exported', 'verb' => 'Mengekspor rekap jadwal mengajar', 'get' => true],
+        'TeacherFeatureController@storeClassAgenda' => ['module' => 'learning', 'noun' => 'agenda kelas', 'event' => 'class_agenda', 'model' => ClassAgenda::class],
+        'TeacherFeatureController@updateClassAgenda' => ['module' => 'learning', 'noun' => 'agenda kelas', 'event' => 'class_agenda'],
+        'TeacherFeatureController@destroyClassAgenda' => ['module' => 'learning', 'noun' => 'agenda kelas', 'event' => 'class_agenda'],
+        'TeacherFeatureController@saveGradeLedger' => ['module' => 'assessment', 'noun' => 'buku nilai course', 'event' => 'grade_ledger_saved', 'verb' => 'Menyimpan'],
+        'TeacherFeatureController@exportGradeLedger' => ['module' => 'report', 'noun' => 'buku nilai course', 'event' => 'grade_ledger_exported', 'verb' => 'Mengekspor', 'get' => true],
+        'TeacherFeatureController@publishAssessmentGrades' => ['module' => 'assessment', 'noun' => 'nilai asesmen', 'event' => 'assessment_grades_publication', 'verb' => 'Mengubah publikasi'],
+        'TeacherFeatureController@remindAssessmentStudents' => ['module' => 'assessment', 'noun' => 'pengingat asesmen', 'event' => 'assessment_reminder_sent', 'verb' => 'Mengirim'],
+        'TeacherFeatureController@remindCourseStudents' => ['module' => 'learning', 'noun' => 'pengingat course', 'event' => 'course_reminder_sent', 'verb' => 'Mengirim'],
         // Student
         'StudentController@enroll' => ['module' => 'learning', 'noun' => 'course', 'event' => 'course_enrolled', 'verb' => 'Bergabung ke'],
         'StudentController@completeMaterial' => ['module' => 'learning', 'noun' => 'materi', 'event' => 'material_completed', 'verb' => 'Menyelesaikan'],
@@ -196,7 +216,10 @@ class RecordApiActivity
                 trim(($model->subject?->name ?? '').' '.($model->classRoom?->name ?? '')),
             ])),
             $model instanceof Course => $model->name,
-            $model instanceof Section, $model instanceof Material => $model->title,
+            $model instanceof Section, $model instanceof Material, $model instanceof ClassAgenda => $model->title,
+            $model instanceof LearningObjective => trim($model->code.' '.$model->title),
+            $model instanceof TeachingSchedule => trim(($model->loadMissing('course', 'classRoom')->course?->name ?? '')
+                .' '.($model->classRoom?->name ?? '').' ('.$model->start_time.'-'.$model->end_time.')'),
             $model instanceof Assessment => $this->assessmentLabel($model),
             $model instanceof Question => '"'.Str::limit(strip_tags((string) $model->prompt), 60).'"',
             $model instanceof Submission => trim($this->assessmentLabel($model->loadMissing('assessment', 'student.user')->assessment)
@@ -219,7 +242,9 @@ class RecordApiActivity
     private function successDetail(string $event, Request $request): ?array
     {
         return match ($event) {
-            'submission_graded' => ['score' => $request->input('score')],
+            'submission_graded' => ['score' => $request->input('score'), 'is_draft' => $request->boolean('is_draft')],
+            'assessment_grades_publication' => ['grades_published' => $request->boolean('grades_published')],
+            'grade_ledger_saved' => ['entries_count' => count((array) $request->input('entries', []))],
             default => null,
         };
     }

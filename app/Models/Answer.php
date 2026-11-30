@@ -10,7 +10,7 @@ class Answer extends Model
 
     protected function casts(): array
     {
-        return ['is_correct' => 'boolean'];
+        return ['is_correct' => 'boolean', 'points_awarded' => 'float'];
     }
 
     public function submission()

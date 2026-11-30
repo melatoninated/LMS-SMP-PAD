@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Models\ClassRoom;
+use App\Models\Course;
 use App\Models\Submission;
 use App\Models\Teacher;
 use Illuminate\Database\Eloquent\Builder;
@@ -14,9 +16,13 @@ class GradeReportService
     {
         $rules = [
             'class_room_id' => ['nullable', 'integer', 'exists:class_rooms,id'],
+            'class_room_ids' => ['nullable', 'array'],
+            'class_room_ids.*' => ['integer', 'exists:class_rooms,id'],
             'subject_id' => ['nullable', 'integer', 'exists:subjects,id'],
             'academic_year_id' => ['nullable', 'integer', 'exists:academic_years,id'],
             'course_id' => ['nullable', 'integer', 'exists:courses,id'],
+            'course_ids' => ['nullable', 'array'],
+            'course_ids.*' => ['integer', 'exists:courses,id'],
             'assessment_id' => ['nullable', 'integer', 'exists:assessments,id'],
             'status' => ['nullable', 'string', 'in:in_progress,submitted,graded,auto_submitted'],
         ];
@@ -25,12 +31,29 @@ class GradeReportService
             $rules['teacher_id'] = ['nullable', 'integer', 'exists:teachers,id'];
         }
 
-        return $request->validate($rules);
+        $filters = $request->validate($rules);
+
+        // Normalise single + array filters into one list each.
+        foreach (['class_room' => 'class_room_ids', 'course' => 'course_ids'] as $single => $plural) {
+            $ids = collect($filters[$plural] ?? [])
+                ->when(! empty($filters["{$single}_id"]), fn (Collection $c) => $c->push($filters["{$single}_id"]))
+                ->map(fn ($id) => (int) $id)
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
+
+            $filters[$plural] = $ids;
+        }
+
+        return $filters;
     }
 
     public function query(array $filters = [], ?Teacher $teacher = null): Builder
     {
         $teacherId = $teacher?->id ?? ($filters['teacher_id'] ?? null);
+        $courseIds = $filters['course_ids'] ?? (! empty($filters['course_id']) ? [(int) $filters['course_id']] : []);
+        $classRoomIds = $filters['class_room_ids'] ?? (! empty($filters['class_room_id']) ? [(int) $filters['class_room_id']] : []);
 
         return Submission::query()
             ->with([
@@ -43,15 +66,12 @@ class GradeReportService
                 'answers.question',
             ])
             ->whereHas('student', fn (Builder $q) => $q->where('is_deleted', false))
+            ->when($courseIds !== [], fn (Builder $q) => $this->applyCourseFilter($q, $courseIds))
             ->whereHas('assessment.section.course', function (Builder $q) use ($teacherId, $filters) {
                 $q->where('is_deleted', false);
 
                 if ($teacherId !== null) {
                     $q->where('teacher_id', $teacherId);
-                }
-
-                if (! empty($filters['course_id'])) {
-                    $q->where('id', $filters['course_id']);
                 }
 
                 if (! empty($filters['academic_year_id'])) {
@@ -64,18 +84,65 @@ class GradeReportService
             })
             ->when(! empty($filters['assessment_id']), fn (Builder $q) => $q->where('assessment_id', $filters['assessment_id']))
             ->when(! empty($filters['status']), fn (Builder $q) => $q->where('status', $filters['status']))
-            ->when(! empty($filters['class_room_id']), function (Builder $q) use ($filters) {
-                $classRoomId = (int) $filters['class_room_id'];
-                $q->where(function (Builder $sub) use ($classRoomId) {
-                    $sub->whereHas('assessment.section.course', fn (Builder $c) => $c->where('class_room_id', $classRoomId))
-                        ->orWhere(function (Builder $fallback) use ($classRoomId) {
-                            $fallback->whereHas('assessment.section.course', fn (Builder $c) => $c->whereNull('class_room_id'))
-                                ->whereHas('student', fn (Builder $s) => $s->where('class_room_id', $classRoomId));
+            ->when($classRoomIds !== [], function (Builder $q) use ($classRoomIds) {
+                $classYears = ClassRoom::whereIn('id', $classRoomIds)->pluck('academic_year_id', 'id');
+
+                $q->where(function (Builder $sub) use ($classRoomIds, $classYears) {
+                    // Course bound to the rombel.
+                    $sub->whereHas('assessment.section.course', fn (Builder $c) => $c->whereIn('class_room_id', $classRoomIds));
+
+                    // Legacy course without rombel, or grouped (multi-rombel)
+                    // content owned by a sibling course: use the student's rombel
+                    // for the same academic year.
+                    foreach ($classRoomIds as $classRoomId) {
+                        $yearId = $classYears[$classRoomId] ?? null;
+                        $sub->orWhere(function (Builder $fallback) use ($classRoomId, $yearId) {
+                            $fallback->whereHas('student', fn (Builder $s) => $s->where('class_room_id', $classRoomId))
+                                ->whereHas('assessment.section.course', function (Builder $c) use ($yearId) {
+                                    $c->where(function (Builder $cc) use ($yearId) {
+                                        $cc->whereNull('class_room_id');
+                                        if ($yearId !== null) {
+                                            $cc->orWhere('academic_year_id', $yearId);
+                                        }
+                                    });
+                                });
                         });
+                    }
                 });
             })
             ->latest('submitted_at')
             ->latest('id');
+    }
+
+    /**
+     * Course filter that also covers grouped (multi-rombel) content: submissions
+     * to an assessment owned by a sibling course count for course X when the
+     * student belongs to X's rombel.
+     */
+    private function applyCourseFilter(Builder $query, array $courseIds): void
+    {
+        $groups = app(CourseGroupService::class);
+        $courses = Course::whereIn('id', $courseIds)->get();
+
+        $query->where(function (Builder $sub) use ($courses, $courseIds, $groups) {
+            $sub->whereHas('assessment.section', fn (Builder $s) => $s->whereIn('course_id', $courseIds));
+
+            foreach ($courses as $course) {
+                if ($course->class_room_id === null) {
+                    continue;
+                }
+
+                $siblingIds = $groups->siblings($course)->pluck('id')->reject(fn ($id) => (int) $id === (int) $course->id)->values()->all();
+                if ($siblingIds === []) {
+                    continue;
+                }
+
+                $sub->orWhere(function (Builder $grouped) use ($course, $siblingIds) {
+                    $grouped->whereHas('assessment.section', fn (Builder $s) => $s->whereIn('course_id', $siblingIds))
+                        ->whereHas('student', fn (Builder $s) => $s->where('class_room_id', $course->class_room_id));
+                });
+            }
+        });
     }
 
     public function buildReport(array $filters = [], ?Teacher $teacher = null): array
@@ -83,12 +150,14 @@ class GradeReportService
         $submissions = $this->query($filters, $teacher)->get();
 
         $rows = $submissions->map(fn (Submission $submission) => $this->formatRow($submission));
+        // Draft grades are not final: they are excluded from graded/average/KKTP figures.
+        $isFinal = fn (array $row) => $row['score'] !== null && ! $row['is_draft_grade'];
 
         $recapByClass = $rows
             ->groupBy(fn (array $row) => $row['class_room_id'] ?? 0)
-            ->map(function (Collection $group) {
+            ->map(function (Collection $group) use ($isFinal) {
                 $first = $group->first();
-                $graded = $group->filter(fn (array $row) => $row['score'] !== null);
+                $graded = $group->filter($isFinal);
                 $withKktp = $graded->filter(fn (array $row) => $row['kktp'] !== null);
                 $passedCount = $withKktp->where('kktp_status', 'tuntas')->count();
                 $failedCount = $withKktp->where('kktp_status', 'belum_tuntas')->count();
@@ -99,7 +168,11 @@ class GradeReportService
                     'grade_level' => $first['grade_level'],
                     'total_submissions' => $group->count(),
                     'graded_count' => $graded->count(),
-                    'pending_grading_count' => $group->whereIn('status', ['submitted', 'auto_submitted'])->whereNull('score')->count(),
+                    'pending_grading_count' => $group
+                        ->filter(fn (array $row) => in_array($row['status'], ['submitted', 'auto_submitted'], true)
+                            && ($row['score'] === null || $row['is_draft_grade']))
+                        ->count(),
+                    'draft_count' => $group->where('is_draft_grade', true)->count(),
                     'average_score' => $graded->isNotEmpty() ? round($graded->avg('score'), 2) : null,
                     'highest_score' => $graded->isNotEmpty() ? (float) $graded->max('score') : null,
                     'lowest_score' => $graded->isNotEmpty() ? (float) $graded->min('score') : null,
@@ -111,12 +184,15 @@ class GradeReportService
             ->sortBy([['grade_level', 'asc'], ['class_room_name', 'asc']])
             ->values();
 
+        $finalRows = $rows->filter($isFinal);
+
         return [
             'summary' => [
                 'total_submissions' => $rows->count(),
-                'graded_count' => $rows->whereNotNull('score')->count(),
-                'passed_count' => $rows->where('kktp_status', 'tuntas')->count(),
-                'failed_count' => $rows->where('kktp_status', 'belum_tuntas')->count(),
+                'graded_count' => $finalRows->count(),
+                'draft_count' => $rows->where('is_draft_grade', true)->count(),
+                'passed_count' => $finalRows->where('kktp_status', 'tuntas')->count(),
+                'failed_count' => $finalRows->where('kktp_status', 'belum_tuntas')->count(),
             ],
             'recap_by_class' => $recapByClass,
             'submissions' => $rows->values(),
@@ -127,7 +203,8 @@ class GradeReportService
     {
         $assessment = $submission->assessment;
         $course = $assessment?->section?->course;
-        $classRoom = $course?->classRoom ?? $submission->student?->classRoom;
+        $classRoom = $this->resolveClassRoom($submission);
+        $rombelCourse = $this->resolveRombelCourse($course, $classRoom);
         $subject = $course?->teachingAssignment?->subject;
         $score = $submission->score !== null ? (float) $submission->score : null;
         $kktp = $assessment?->passing_score !== null ? (float) $assessment->passing_score : null;
@@ -145,8 +222,11 @@ class GradeReportService
             'academic_year_name' => $course?->academicYear?->name,
             'subject_id' => $subject?->id,
             'subject_name' => $subject?->name ?? $course?->name,
-            'course_id' => $course?->id,
-            'course_name' => $course?->name,
+            // course_id = course of the student's rombel; owner_course_id = course
+            // that owns the assessment (differs only for grouped multi-rombel content).
+            'course_id' => $rombelCourse?->id,
+            'course_name' => $rombelCourse?->name,
+            'owner_course_id' => $course?->id,
             'teacher_id' => $course?->teacher_id,
             'teacher_name' => $course?->teacher?->user?->name,
             'assessment_id' => $assessment?->id,
@@ -159,8 +239,52 @@ class GradeReportService
             'kktp_status' => $kktpStatus,
             'is_passed' => $kktpStatus === 'tuntas' ? true : ($kktpStatus === 'belum_tuntas' ? false : null),
             'status' => $submission->status,
+            'is_draft_grade' => (bool) $submission->is_draft_grade,
             'feedback' => $submission->feedback,
         ];
+    }
+
+    /**
+     * Whether students/parents may see the score of this submission.
+     *
+     * Hidden while the grade is a draft, or while the teacher has not published
+     * the assessment's grades (assessments.grades_published).
+     */
+    public function isGradeVisibleToStudent(Submission $submission): bool
+    {
+        if ((bool) $submission->is_draft_grade) {
+            return false;
+        }
+
+        return (bool) ($submission->assessment?->grades_published ?? false);
+    }
+
+    /**
+     * Row for student/parent consumers: grade data is masked until published.
+     */
+    public function formatRowForStudent(Submission $submission): array
+    {
+        $row = $this->formatRow($submission);
+        unset($row['is_draft_grade']);
+
+        $visible = $this->isGradeVisibleToStudent($submission);
+        $row['grade_visible'] = $visible;
+        $row['grades_published'] = (bool) ($submission->assessment?->grades_published ?? false);
+
+        if (! $visible) {
+            $row['score'] = null;
+            $row['feedback'] = null;
+            $row['kktp_status'] = $row['score'] === null && $submission->score !== null
+                ? 'menunggu_publikasi'
+                : 'belum_dinilai';
+            $row['is_passed'] = null;
+            if ($submission->status === 'graded') {
+                // Do not reveal that a final grade exists before publication.
+                $row['status'] = 'submitted';
+            }
+        }
+
+        return $row;
     }
 
     public function resolveKktpStatus(?float $score, ?float $kktp): string
@@ -174,5 +298,40 @@ class GradeReportService
         }
 
         return $score >= $kktp ? 'tuntas' : 'belum_tuntas';
+    }
+
+    private function resolveRombelCourse(?Course $course, ?ClassRoom $classRoom): ?Course
+    {
+        if ($course === null || $classRoom === null || $course->class_room_id === null
+            || (int) $course->class_room_id === (int) $classRoom->id) {
+            return $course;
+        }
+
+        return app(CourseGroupService::class)->siblings($course)
+            ->first(fn (Course $item) => (int) $item->class_room_id === (int) $classRoom->id) ?? $course;
+    }
+
+    /**
+     * Rombel of the submission. For grouped (multi-rombel) content owned by a
+     * sibling course, the student's own rombel of the same academic year is used.
+     */
+    private function resolveClassRoom(Submission $submission): ?ClassRoom
+    {
+        $course = $submission->assessment?->section?->course;
+        $courseClass = $course?->classRoom;
+        $studentClass = $submission->student?->classRoom;
+
+        if ($courseClass === null) {
+            return $studentClass;
+        }
+
+        if ($studentClass !== null
+            && $studentClass->id !== $courseClass->id
+            && $course->academic_year_id !== null
+            && $studentClass->academic_year_id === $course->academic_year_id) {
+            return $studentClass;
+        }
+
+        return $courseClass;
     }
 }

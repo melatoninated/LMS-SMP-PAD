@@ -11,6 +11,11 @@ use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
 {
+    public function register(): void
+    {
+        $this->app->scoped(\App\Services\CourseGroupService::class);
+    }
+
     public function boot(): void
     {
         Gate::policy(Course::class, CoursePolicy::class);

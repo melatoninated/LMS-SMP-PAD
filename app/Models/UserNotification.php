@@ -9,6 +9,8 @@ class UserNotification extends Model
     public const TYPE_NEW_ASSIGNMENT = 'new_assignment';
     public const TYPE_ASSIGNMENT_REMINDER = 'assignment_reminder';
     public const TYPE_GRADES_PUBLISHED = 'grades_published';
+    public const TYPE_SUBMISSION_RECEIVED = 'submission_received';
+    public const TYPE_TEACHING_ASSIGNMENT = 'teaching_assignment';
 
     protected $table = 'user_notifications';
 
