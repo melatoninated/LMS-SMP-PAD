@@ -140,5 +140,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::match(['put', 'patch'], 'profile/profiling', [StudentController::class, 'saveProfiling']);
     });
 
-    Route::middleware(['force.password', 'role:parent'])->get('parent/dashboard', [ParentController::class, 'dashboard']);
+    Route::middleware(['force.password', 'role:parent'])->prefix('parent')->group(function () {
+        Route::get('dashboard', [ParentController::class, 'dashboard']);
+        Route::match(['put', 'patch'], 'profile', [ParentController::class, 'updateProfile']);
+    });
 });

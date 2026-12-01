@@ -30,6 +30,27 @@ use Maatwebsite\Excel\Facades\Excel;
 
 class AdminController extends Controller
 {
+    private const GENDER_MESSAGES = ['gender.in' => 'Jenis kelamin harus L (Laki-laki) atau P (Perempuan).'];
+
+    /** Accept "L"/"P" as well as the UI labels "Laki-laki"/"Perempuan"; stored as L/P. */
+    private function normalizeGender(Request $request): void
+    {
+        if (! $request->has('gender')) {
+            return;
+        }
+        $value = $request->input('gender');
+        if (is_string($value)) {
+            $key = strtolower(trim($value));
+            $value = match (true) {
+                $key === '' => null,
+                in_array($key, ['l', 'laki-laki', 'laki laki', 'male'], true) => 'L',
+                in_array($key, ['p', 'perempuan', 'female'], true) => 'P',
+                default => $value,
+            };
+        }
+        $request->merge(['gender' => $value]);
+    }
+
     public function dashboard()
     {
         return response()->json(['data' => [
@@ -146,13 +167,15 @@ class AdminController extends Controller
             ]);
         }
 
+        $this->normalizeGender($request);
         $data = $request->validate([
             'name' => ['required'],
             'nisn' => ['required', 'digits:10', 'unique:students,nisn', 'unique:users,username'],
             'birth_date' => ['required', 'date'],
             'cohort_year' => ['required', 'integer'],
             'class_room_id' => ['nullable', 'exists:class_rooms,id'],
-        ]);
+            'gender' => ['nullable', 'in:L,P'],
+        ], self::GENDER_MESSAGES);
 
         $student = DB::transaction(function () use ($data) {
             $name = $data['name'];
@@ -324,13 +347,16 @@ class AdminController extends Controller
         if ($request->isMethod('delete')) {
             return $this->softDelete($student, $student->user);
         }
+        $this->normalizeGender($request);
         $data = $request->validate([
             'name' => ['required', 'string', 'max:255'],
             'nisn' => ['required', 'digits:10', Rule::unique('students', 'nisn')->ignore($student->id), Rule::unique('users', 'username')->where('role', 'student')->ignore($student->user_id)],
             'birth_date' => ['required', 'date_format:Y-m-d'],
             'cohort_year' => ['required', 'integer'],
             'class_room_id' => ['nullable', 'exists:class_rooms,id'],
-        ]);
+            // "sometimes": older clients that omit gender keep the stored value.
+            'gender' => ['sometimes', 'nullable', 'in:L,P'],
+        ], self::GENDER_MESSAGES);
         DB::transaction(function () use ($student, $data) {
             $student->user->update(['name' => $data['name'], 'username' => $data['nisn']]);
             $student->update(collect($data)->except('name')->all());

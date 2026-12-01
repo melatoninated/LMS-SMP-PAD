@@ -70,8 +70,8 @@ All endpoints below require an authenticated `admin`. `DELETE` endpoints perform
 | PUT | `/admin/teachers/{teacher}` | Update teacher | `name`, unique `email`, unique `employee_no`; optional `phone` | `data`: updated teacher with user |
 | DELETE | `/admin/teachers/{teacher}` | Soft-delete teacher/user | — | `204` |
 | GET | `/admin/students` | List active students | — | `data`: students with user and class |
-| POST | `/admin/students` | Create student/user | `name`, unique 10-digit `nisn`, `birth_date`, `cohort_year`; optional existing `class_room_id` | `201` `data`: student with user/class |
-| PUT | `/admin/students/{student}` | Update student | `name`, unique 10-digit `nisn`, `birth_date` (`Y-m-d`), `cohort_year`; optional `class_room_id` | `data`: updated student |
+| POST | `/admin/students` | Create student/user | `name`, unique 10-digit `nisn`, `birth_date`, `cohort_year`; optional existing `class_room_id`, optional `gender` (`L`/`P`; `Laki-laki`/`Perempuan` accepted and stored as `L`/`P`) | `201` `data`: student with user/class |
+| PUT | `/admin/students/{student}` | Update student | `name`, unique 10-digit `nisn`, `birth_date` (`Y-m-d`), `cohort_year`; optional `class_room_id`, optional `gender` (`L`/`P`/`null`; omitted = unchanged) | `data`: updated student |
 | DELETE | `/admin/students/{student}` | Soft-delete student/user | — | `204` |
 | POST | `/admin/students/{student}/reset-password` | Reset student password | — | `200`; password is birth date formatted `DDMMYYYY` |
 | POST | `/admin/students/import` | Import spreadsheet | multipart `file`: required XLSX, max 10 MB | `201` `{message, imported}`; `422` may include `failures` |
@@ -243,6 +243,7 @@ The assessment response deliberately hides the `is_correct` field from question 
 | Method | Endpoint | Auth / role | Purpose | Response |
 | --- | --- | --- | --- | --- |
 | GET | `/parent/dashboard` | Authenticated `parent` | View linked child's course progress and submissions | `data`: `student`, `course_progress`, `submissions`, `alerts` |
+| PUT/PATCH | `/parent/profile` | Authenticated `parent` | Update own WhatsApp/phone number. Body `{ "phone": string \| null }` (key required; non-digits stripped; 8–15 digits; `null`/`""` clears) | `data`: parent profile, `message`; `422` `errors.phone` |
 
 The current implementation reads one `student` relation from the parent profile. Frontend UI should not assume multi-child support from this endpoint.
 

@@ -58,4 +58,31 @@ class ParentController extends Controller
             'alerts' => ['pending_grading' => $submissions->where('status', 'submitted')->count()],
         ]]);
     }
+
+    /**
+     * Parents may only maintain their own WhatsApp / phone number.
+     * Name, address and child link stay admin-managed.
+     */
+    public function updateProfile(Request $request)
+    {
+        $profile = $request->user()->parentProfile;
+        abort_if($profile === null || $profile->is_deleted, 404, 'Profil orang tua tidak ditemukan.');
+
+        if ($request->has('phone') && is_string($phone = $request->input('phone'))) {
+            $request->merge(['phone' => preg_replace('/\D/', '', $phone) ?: null]);
+        }
+
+        $data = $request->validate([
+            'phone' => ['present', 'nullable', 'digits_between:8,15'],
+        ], [
+            'phone.digits_between' => 'Nomor WhatsApp / HP harus terdiri dari 8–15 angka.',
+        ]);
+
+        $profile->update(['phone' => $data['phone']]);
+
+        return response()->json([
+            'data' => $profile->fresh(),
+            'message' => $data['phone'] ? 'Nomor WhatsApp / HP berhasil disimpan.' : 'Nomor WhatsApp / HP berhasil dihapus.',
+        ]);
+    }
 }
