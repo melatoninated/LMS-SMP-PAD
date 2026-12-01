@@ -11,7 +11,9 @@ use App\Models\ProfilingQuestion;
 use App\Models\Question;
 use App\Models\Student;
 use App\Models\StudentClassHistory;
+use App\Models\Subject;
 use App\Models\Teacher;
+use App\Models\TeachingAssignment;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Database\Seeder;
@@ -86,11 +88,14 @@ class DatabaseSeeder extends Seeder
             ['G001', 'guru1@example.com', 'Bu Ratna'],
             ['G002', 'guru2@example.com', 'Pak Dimas'],
         ])->map(
+            // Match on email: admins may change a teacher's username (e.g. to
+            // their NIP), which would make a username lookup miss the existing
+            // row and then collide on the unique email.
             fn ($row) => User::firstOrCreate(
-                ['username' => $row[0]],
+                ['email' => $row[1]],
                 [
+                    'username' => $row[0],
                     'name' => $row[2],
-                    'email' => $row[1],
                     'password' => Hash::make('GuruDev!2026'),
                     'role' => 'teacher',
                 ]
@@ -195,7 +200,7 @@ class DatabaseSeeder extends Seeder
             ]
         );
 
-        Course::firstOrCreate(
+        $indonesian = Course::firstOrCreate(
             ['name' => 'Bahasa Indonesia'],
             [
                 'teacher_id' => $teachers[1]->id,
@@ -204,7 +209,7 @@ class DatabaseSeeder extends Seeder
             ]
         );
 
-        Course::firstOrCreate(
+        $science = Course::firstOrCreate(
             ['name' => 'IPA'],
             [
                 'teacher_id' => $teachers[0]->id,
@@ -212,6 +217,58 @@ class DatabaseSeeder extends Seeder
                 'description' => 'Course demo IPA',
             ]
         );
+
+        // =========================
+        // MASTER MAPEL & PENUGASAN MENGAJAR
+        // =========================
+        $subjects = collect([
+            ['MTK', 'Matematika'],
+            ['BIN', 'Bahasa Indonesia'],
+            ['IPA', 'IPA'],
+            ['IPS', 'IPS'],
+            ['BIG', 'Bahasa Inggris'],
+            ['PAI', 'Pendidikan Agama Islam'],
+            ['PPKN', 'Pendidikan Pancasila'],
+            ['PJOK', 'PJOK'],
+            ['SBD', 'Seni Budaya'],
+            ['INF', 'Informatika'],
+        ])->mapWithKeys(function ($row) {
+            [$code, $name] = $row;
+            // Reuse a subject an admin already created with the same name or
+            // code so re-seeding never violates the unique constraints.
+            $subject = Subject::where('name', $name)->orWhere('code', $code)->first()
+                ?? Subject::create(['code' => $code, 'name' => $name]);
+
+            return [$name => $subject];
+        });
+
+        // Link the demo courses to the subject master through a teaching
+        // assignment. Only teaching_assignment_id is set: filling
+        // class_room_id/academic_year_id would narrow student visibility from
+        // "every student at or above target_grade" to a single class.
+        foreach ([
+            [$math, 'Matematika', '7A'],
+            [$indonesian, 'Bahasa Indonesia', '8A'],
+            [$science, 'IPA', '9A'],
+        ] as [$course, $subjectName, $className]) {
+            $classRoom = ClassRoom::where('academic_year_id', $academicYear->id)
+                ->where('name', $className)
+                ->firstOrFail();
+
+            $assignment = TeachingAssignment::firstOrCreate(
+                [
+                    'teacher_id' => $course->teacher_id,
+                    'subject_id' => $subjects[$subjectName]->id,
+                    'academic_year_id' => $academicYear->id,
+                    'class_room_id' => $classRoom->id,
+                ],
+                ['grade_level' => $classRoom->grade_level]
+            );
+
+            if ($course->teaching_assignment_id === null) {
+                $course->update(['teaching_assignment_id' => $assignment->id]);
+            }
+        }
 
         // =========================
         // SECTION & MATERIAL
