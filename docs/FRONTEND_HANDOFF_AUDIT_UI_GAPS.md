@@ -5,138 +5,241 @@
 **Sumber:** Audit frontend bagian 2, "Tampilan Sudah Ada di Frontend, Tetapi Tidak Ada Endpoint / Dukungannya di Backend Terbaru" (8 temuan)
 **Base URL:** `NEXT_PUBLIC_API_URL` (mis. `https://lms-smp-backend.wasmer.app/api`)
 
-Setiap temuan sudah dicek ke kode backend (`routes/api.php`, controller, model, migration) dan ke kode frontend. **Kedelapan temuan valid.** Dokumen ini menjelaskan apa yang sudah diperbaiki di backend, apa yang perlu diubah di frontend, dan apa yang masih menunggu keputusan produk.
+Setiap temuan sudah dicek ke kode backend dan frontend. **Kedelapan temuan valid.** Untuk #1–#6, backend sekarang menyediakan endpoint/field yang dibutuhkan UI. Dokumen ini menjelaskan kontraknya dan perubahan apa yang perlu dilakukan di frontend.
+
+> **Prasyarat deploy:** ada **1 migration baru** (`2026_12_01_000000_add_capacity_to_class_rooms_table`). Sebelum migration dijalankan, `capacity` diabaikan dengan aman (selalu `null`).
 
 ---
 
 ## 1. Ringkasan
 
-| # | Fitur | Kategori | Status |
+| # | Fitur | Status backend | Perlu perubahan FE? |
 |---|---|---|---|
-| 1 | Orang Tua: simpan nomor WhatsApp | Backend (regresi) | ✅ **Selesai di backend.** FE tidak perlu diubah |
-| 2 | Admin: impor CSV guru | Requirement/Design | ⏸️ Belum dibuat. UI sudah menampilkan "belum tersedia", jadi aman |
-| 3 | Admin: proses kenaikan kelas | Requirement/Design | ⏸️ Belum dibuat. UI sudah menampilkan "belum tersedia", jadi aman |
-| 4a | Admin: jenis kelamin siswa | Integrasi | ✅ **Backend siap.** ⚠️ **FE wajib mengirim & membaca `gender`** |
-| 4b | Admin: badge kapasitas rombel | Requirement/Design | ⏸️ Kolom `capacity` belum ada. Tampilan `…/—` sudah benar untuk sekarang |
-| 5 | Admin: orang tua (hubungan, email, multi-anak, sedang login, Terkunci) | Backend + Design | ⏸️ Belum dibuat. Menunggu keputusan desain (lihat §4) |
-| 6 | Admin: kolom ringkasan Laporan Nilai | Backend | ⏸️ Belum dibuat. Kolom tetap `—` |
-| 7 | Guru: ekspor CSV (kelas, materi, per asesmen) | Bukan bug | ✔️ Ekspor di browser sudah berfungsi. Endpoint backend opsional |
-| 8 | Siswa: unduh PDF hasil kuis | Bukan bug | ✔️ `window.print()` sudah berfungsi. Endpoint backend opsional |
+| 1 | Orang Tua: simpan nomor WhatsApp | ✅ `PUT /parent/profile` | ❌ Tidak (kontrak sama dengan yang sudah dipakai FE) |
+| 2 | Admin: impor guru | ✅ `POST /admin/teachers/import` | ⚠️ Ya, sambungkan tombol impor |
+| 3 | Admin: proses kenaikan kelas | ✅ `POST /admin/academic-years/{id}/promote` | ⚠️ Ya, sambungkan tombol + tampilkan pratinjau |
+| 4a | Admin: jenis kelamin siswa | ✅ `gender` diterima & dikembalikan | ⚠️ Ya, kirim & baca `gender` |
+| 4b | Admin: kapasitas rombel | ✅ `class_rooms.capacity` + validasi penuh | ⚠️ Ya, baca `capacity` |
+| 5 | Admin: orang tua (hubungan, email, multi-anak, sedang login, Terkunci) | ✅ Semua field + endpoint kunci akun | ⚠️ Ya, kirim field baru & sambungkan tombol |
+| 6 | Admin: ringkasan Laporan Nilai | ✅ `course_summaries` + `teacher_employee_no` | ⚠️ Ya, ganti kolom `—` |
+| 7 | Guru: ekspor CSV | — Bukan bug | ❌ Ekspor di browser sudah berfungsi |
+| 8 | Siswa: PDF hasil kuis | — Bukan bug | ❌ `window.print()` sudah berfungsi |
 
-**Tidak ada perubahan yang *breaking*.** Semua tambahan bersifat opsional dan kompatibel dengan frontend yang sekarang.
+**Tidak ada perubahan yang *breaking*.** Semua field baru bersifat tambahan/opsional; FE lama tetap berjalan.
 
 ---
 
-## 2. ✅ #1 — `PUT /api/parent/profile` (nomor WhatsApp orang tua)
-
-**Masalah:** `parent-phone-card.tsx` → `app/api/parent/profile/route.ts` memanggil `PUT parent/profile`, tetapi backend hanya punya `GET parent/dashboard`, sehingga tombol simpan selalu gagal (404).
-
-**Perbaikan backend:** endpoint ini ditambahkan lagi. Kontraknya sama dengan yang sudah dipakai FE, **jadi tidak ada perubahan di frontend.**
+## 2. #1 — Nomor WhatsApp orang tua ✅ (tanpa perubahan FE)
 
 ```
-PUT   /api/parent/profile      (PATCH juga diterima)
-Auth: Bearer token, role = parent, password sudah diganti (middleware force.password)
-Body: { "phone": "081234567890" }   // atau { "phone": null } untuk menghapus
+PUT /api/parent/profile        (PATCH juga diterima; role parent)
+Body: { "phone": "081234567890" }  |  { "phone": null }   → hapus nomor
 ```
+- Key `phone` wajib ada. Karakter selain angka dihapus, panjang 8–15 digit.
+- `200` → `{ data: <parent profile>, message: "Nomor WhatsApp / HP berhasil disimpan." }`
+- `422` → `errors.phone[0] = "Nomor WhatsApp / HP harus terdiri dari 8–15 angka."`. Ini cocok dengan `parent-phone-card.tsx`.
+- Nilai baru terbaca di `GET auth/me` → `user.parent_profile.phone`.
 
-| Aturan | Perilaku |
-|---|---|
-| Key `phone` | **Wajib dikirim** (boleh `null`) |
-| Normalisasi | Semua karakter selain angka dihapus (`"0812-3456 7890"` → `"081234567890"`). String kosong dianggap `null` |
-| Validasi | 8–15 digit |
-| Field lain | Diabaikan. Nama, alamat, dan anak yang ditautkan tetap dikelola admin |
+---
 
-**Respons 200**
+## 3. #2 — Impor guru
+
+```
+POST /api/admin/teachers/import      multipart/form-data, field "file"
+File: .csv (pemisah "," atau ";" terdeteksi otomatis) atau .xlsx, maks 10 MB
+```
+| Kolom header | Wajib | Alias yang diterima |
+|---|---|---|
+| `nama` | ✅ | `name`, `nama_guru`, `nama_lengkap` |
+| `nip` | ✅ unik, jadi username login | `employee_no`, `nip_guru`, `nomor_induk` |
+| `email` | ✅ unik | `alamat_email`, `e_mail` |
+| `telepon` | — | `phone`, `no_hp`, `no_telepon`, `nomor_hp`, `hp`, `whatsapp` |
+
+- **All-or-nothing:** satu baris salah → tidak ada data yang disimpan.
+- Password awal = NIP (jika ≥ 8 karakter), selain itu `GuruDev!2026`. Guru wajib mengganti password saat login pertama.
+- `201` → `{ message: "Impor berhasil.", imported: 12 }`
+- `422` → `{ message: "Impor dibatalkan; tidak ada data yang disimpan.", failures: [{ row: 3, errors: ["NIP sudah terdaftar", "format email tidak valid"] }] }` (`row` = nomor baris di file, header = baris 1)
+
+**FE (`pengguna/guru/page.tsx`, ±baris 208):** ganti pesan "Impor data guru belum tersedia saat ini." dengan upload `FormData` ke `admin/teachers/import`. Tampilkan `failures` per baris, lalu muat ulang daftar guru. `accept` boleh ditambah `.xlsx`.
+
+> Impor siswa (`POST /admin/students/import`) kini juga membaca kolom opsional **`jenis_kelamin`** (`L`/`P`/`Laki-laki`/`Perempuan`) dan menolak baris yang membuat rombel melebihi kapasitas.
+
+---
+
+## 4. #3 — Proses kenaikan kelas
+
+```
+POST /api/admin/academic-years/{id}/promote
+Body: { "dry_run": true }    // default true = hanya pratinjau, tidak menyimpan
+      { "dry_run": false }   // eksekusi
+```
+**Aturan:**
+- Tahun ajaran **harus sudah aktif** (aktifkan dulu via `.../activate`). Jika belum → `422`.
+- Tingkat tujuan mengikuti aturan angkatan yang sudah ada: `7 + start_year − cohort_year`.
+- Rombel tujuan = rombel di tahun ajaran tersebut dengan tingkat tujuan dan **akhiran paralel yang sama**: `VII A → VIII A`, `7B → 8B`, `Kelas 8 C → Kelas 9 C`, `VIII Unggulan → IX Unggulan`.
+- Siswa yang sudah berada di rombel yang benar tidak diubah (`already_placed`).
+- Siswa yang melewati kelas 9 dihitung `graduated`. Status lulus sudah diatur saat tahun ajaran diaktifkan.
+- Siswa yang tidak punya padanan unik, tidak punya rombel asal, atau rombel tujuannya penuh masuk `unmatched` beserta alasannya. Mereka tetap bisa memilih rombel sendiri (alur update kelas siswa) atau diedit admin.
+- Eksekusi memperbarui `students.class_room_id` + `student_class_histories` dan dicatat di audit log.
+
+**Respons:**
 ```json
 {
-  "data": { "id": 3, "user_id": 12, "student_id": 7, "phone": "081234567890", "address": null, "is_deleted": false, ... },
-  "message": "Nomor WhatsApp / HP berhasil disimpan."
+  "data": {
+    "dry_run": true,
+    "academic_year": { "id": 3, "name": "2027/2028", "is_active": true },
+    "summary": { "promoted": 180, "already_placed": 12, "graduated": 95, "unmatched": 4 },
+    "promoted":  [{ "student_id": 1, "name": "…", "nisn": "…", "from_class": "VII A", "expected_grade": 8, "to_class_id": 21, "to_class": "VIII A" }],
+    "unmatched": [{ "student_id": 9, "name": "…", "nisn": "…", "from_class": "VII E", "expected_grade": 8, "reason": "Tidak ada rombel kelas 8 yang paralel dengan VII E di tahun ajaran 2027/2028." }]
+  },
+  "message": "Pratinjau kenaikan kelas: 180 siswa akan dipindahkan."
 }
 ```
-Jika nomor dihapus, `message` menjadi `"Nomor WhatsApp / HP berhasil dihapus."`.
-
-**Respons 422**
-```json
-{ "message": "...", "errors": { "phone": ["Nomor WhatsApp / HP harus terdiri dari 8–15 angka."] } }
-```
-Ini cocok dengan `cause.fieldErrors?.phone?.[0]` di `parent-phone-card.tsx`.
-
-Setelah `router.refresh()`, nilai baru terbaca dari `GET /api/auth/me` → `parent_profile.phone` (sudah ada sebelumnya).
+**FE (`master-data/tahun-ajaran/page.tsx`, ±baris 321):** tombol "Proses Kenaikan Kelas" → panggil `dry_run: true`, tampilkan ringkasan + daftar `unmatched` di modal konfirmasi → tombol "Proses" memanggil `dry_run: false`.
 
 ---
 
-## 3. ⚠️ #4a — Jenis kelamin siswa (`gender`)
+## 5. #4a — Jenis kelamin siswa
 
-**Masalah:** kolom `students.gender` sudah ada dan sudah dipakai oleh fitur guru (buku nilai, daftar submission), tetapi:
-- Backend: `POST/PUT /admin/students` tidak menerima `gender`. **Sudah diperbaiki.**
-- Frontend: `pengguna/siswa/page.tsx` mewajibkan radio Jenis Kelamin, tetapi nilainya **tidak dimasukkan ke payload**, dan saat memetakan data dari API nilainya di-*hardcode* `gender: "—"` (sekitar baris 131). **Perlu diperbaiki di FE.**
-
-### Kontrak backend (baru)
-
-| Endpoint | Field `gender` |
+| Endpoint | `gender` |
 |---|---|
-| `POST /api/admin/students` | opsional, `"L"` \| `"P"` \| `null` |
-| `PUT /api/admin/students/{id}` | opsional, `"L"` \| `"P"` \| `null`. **Jika tidak dikirim, nilai lama tidak berubah** |
+| `POST /admin/students` | opsional: `"L"` \| `"P"` \| `null` |
+| `PUT /admin/students/{id}` | opsional. **Tidak dikirim = nilai lama tetap** |
+| `GET /admin/students` | dikembalikan: `"L"` \| `"P"` \| `null` (data lama) |
 
-- Format simpan **kanonik: `"L"` / `"P"`**, sama dengan yang dibaca fitur guru dan ekspor buku nilai.
-- Backend juga menerima label UI `"Laki-laki"` / `"Perempuan"` (huruf besar/kecil bebas) dan otomatis mengubahnya ke `L`/`P`. Jadi FE boleh mengirim nilai radio apa adanya.
-- Nilai lain → 422 `errors.gender: ["Jenis kelamin harus L (Laki-laki) atau P (Perempuan)."]`
-- `GET /api/admin/students` sudah mengembalikan `gender` pada setiap item (`"L"`, `"P"`, atau `null` untuk data lama).
+Backend juga menerima `"Laki-laki"`/`"Perempuan"` dan menyimpannya sebagai `L`/`P`. Nilai lain → `422 errors.gender`.
 
-### Yang perlu diubah FE (`app/admin/pengguna/siswa/page.tsx`)
-
-1. **Kirim `gender`** di payload create/update (sekitar baris 258–266, bersama `birth_date`/`cohort_year`):
-   ```ts
-   gender: form.gender === "Perempuan" ? "P" : form.gender === "Laki-laki" ? "L" : null,
-   ```
-   (atau kirim `form.gender` langsung, karena backend menormalisasi)
-2. **Baca `gender` dari API** saat memetakan item (ganti `gender: "—"` di sekitar baris 131):
-   ```ts
-   gender: item.gender === "L" ? "Laki-laki" : item.gender === "P" ? "Perempuan" : "—",
-   ```
-3. Saat membuka modal edit untuk siswa lama yang `gender`-nya `null`, jangan isi `form.gender` dengan `"—"`. Kosongkan agar validasi "Pilih jenis kelamin." muncul, atau gunakan default `"Laki-laki"`.
-4. Tambahkan `gender?: "L" | "P" | null` ke tipe respons siswa admin (`lib/api.ts` / tipe lokal halaman).
-
-> Impor XLSX siswa (`POST /admin/students/import`) **belum** membaca kolom jenis kelamin. Siswa hasil impor akan bernilai `gender: null` sampai diedit.
+**FE (`pengguna/siswa/page.tsx`):**
+1. Payload create/update (±baris 258–266): tambahkan `gender: form.gender === "Perempuan" ? "P" : form.gender === "Laki-laki" ? "L" : null`.
+2. Mapping API (±baris 131, saat ini hardcode `"—"`): `gender: item.gender === "L" ? "Laki-laki" : item.gender === "P" ? "Perempuan" : "—"`.
+3. Saat edit siswa lama dengan `gender: null`, jangan isi form dengan `"—"`.
 
 ---
 
-## 4. ⏸️ Belum dibuat — menunggu keputusan
+## 6. #4b — Kapasitas rombel
 
-UI berikut **tetap seperti sekarang** (tombol "belum tersedia" / nilai `—`) sampai backend menyediakannya. Kami membutuhkan keputusan dari tim produk/FE untuk poin-poin ini:
+- `GET /admin/classes` kini mengembalikan `capacity` (`null` = tanpa batas) dan **`active_students_count`** (siswa yang tidak terhapus; `students_count` tetap ada seperti sebelumnya).
+- `POST/PUT /admin/classes` menerima `capacity` opsional (1–100, `null` = tanpa batas). Saat update, kapasitas tidak boleh lebih kecil dari jumlah siswa aktif → `422 errors.capacity`.
+- Rombel penuh ditolak saat:
+  - admin tambah/ubah siswa → `422 errors.class_room_id[0] = "Rombel VIII A sudah penuh (kapasitas 32 siswa)."`
+  - siswa memilih rombel sendiri (`PUT student/profile/class`) → `422 message`
+  - impor siswa → baris gagal
+  - proses kenaikan kelas → siswa masuk `unmatched`
 
-### #5 Manajemen Orang Tua
-Kondisi backend saat ini:
-- `POST/PUT /admin/parents` menerima: `name`, `student_id` (**unik**: satu anak = satu akun orang tua), `phone`, `address`.
-- `relation` (hubungan dengan siswa) **belum ada kolomnya**.
-- `email` tidak disimpan. Login orang tua memakai NISN anak sebagai username, jadi **satu akun = satu anak**.
-- Multi-anak: tabel pivot `parent.students()` sudah ada, tetapi `GET /parent/dashboard` hanya membaca satu `student`, dan username login terikat ke NISN satu anak. Butuh desain ulang login dan dashboard sebelum bisa dibuat.
-- `is_logged_in` / `last_login_at` sejauh ini hanya ada di `GET /admin/students`. Menambahkannya ke `GET /admin/parents` (dan guru) bisa dikerjakan cepat jika diminta.
-- Status **"Terkunci"** belum ada di backend sama sekali (tidak ada lockout akun, hanya *throttle* login per menit). **Sementara ini sembunyikan filter "Terkunci"** di daftar Siswa, Guru, dan Orang Tua, atau tandai sebagai "segera".
-
-Pertanyaan untuk FE/produk:
-1. Apakah satu akun orang tua memang harus bisa memegang beberapa anak? Jika ya, username login apa yang dipakai (email? nomor HP?), dan bagaimana dashboard memilih anak?
-2. Nilai `relation` yang diizinkan: `ayah` / `ibu` / `wali`?
-3. Definisi "Terkunci": dikunci admin secara manual, atau otomatis setelah N kali gagal login?
-
-### #6 Ringkasan Laporan Nilai per Mapel
-`GET /admin/grades/report` belum mengembalikan `modules_count`, `active_assessments_count`, `average_progress`, maupun `teacher.employee_no`. Ini bisa ditambahkan tanpa perubahan skema. Mohon konfirmasi nama field yang diharapkan FE sebelum kami kerjakan.
-
-### #2 Impor guru, #3 Kenaikan kelas, #4b Kapasitas rombel
-Ketiganya adalah fitur baru. #3 (memindahkan siswa ke rombel tingkat berikutnya, meluluskan kelas 9, mencatat `class_histories`) dan #4b (kolom `class_rooms.capacity` + migration) membutuhkan spesifikasi lebih dulu.
-
-### #7 Ekspor CSV guru & #8 PDF hasil kuis siswa
-**Tidak perlu tindakan.** Keduanya sudah berfungsi di sisi browser. Backend hanya menyediakan ekspor `.xlsx` resmi (rekap nilai mapel & buku nilai). Endpoint server baru hanya diperlukan jika ada kebutuhan format resmi atau data besar.
+**FE:**
+- `pengguna/siswa/page.tsx` (±baris 143, saat ini `capacity: null`): pakai `capacity` dari API dan `filled: active_students_count`. Badge "Kapasitas x/y (Penuh/Sisa n kursi)" akan langsung berfungsi.
+- Tambahkan input "Kapasitas" di form Rombel (master data) bila diinginkan.
 
 ---
 
-## 5. File backend yang berubah
+## 7. #5 — Manajemen orang tua & status "Terkunci"
+
+### 7.1 Field baru di `POST/PUT /admin/parents`
+| Field | Keterangan |
+|---|---|
+| `student_id` | **Anak utama**, wajib, unik. NISN-nya tetap dipakai sebagai username login orang tua |
+| `student_ids[]` | Opsional: **semua anak tertaut** (multi-child, maks 10). Anak utama otomatis ikut. Saat `PUT`, tidak dikirim = tetap |
+| `relation` | Opsional: `"Ayah Kandung"` \| `"Ibu Kandung"` \| `"Wali Murid"` (alias `ayah`/`ibu`/`wali` diterima). Saat `PUT`, tidak dikirim = tetap |
+| `email` | Opsional, unik, disimpan di akun user (`user.email`). `""`/`null` mengosongkan. Saat `PUT`, tidak dikirim = tetap |
+| `phone`, `address`, `name` | Sama seperti sebelumnya |
+
+Error: `errors.student_id` ("Siswa ini sudah menjadi anak utama dari akun orang tua lain."), `errors.relation`, `errors.email` ("Email sudah dipakai akun lain."), `errors["student_ids.0"]`.
+
+### 7.2 Respons `GET /admin/parents` (juga respons POST/PUT)
+```json
+{
+  "id": 3, "phone": "0812…", "address": "…", "student_id": 7,
+  "user": { "id": 12, "name": "Budi", "email": "budi@mail.com", "is_active": true, "must_change_password": false },
+  "student":  { "id": 7, "nisn": "…", "user": { "name": "…" }, "class_room": { "name": "VIII A" } },
+  "students": [ { "id": 7, "...": "..." }, { "id": 9, "...": "..." } ],
+  "relation": "Ayah Kandung",
+  "student_ids": [7, 9],
+  "children_count": 2,
+  "additional_children_count": 1,
+  "is_locked": false,
+  "is_logged_in": true,
+  "last_login_at": "2026-12-01T08:10:00+07:00",
+  "last_activity_at": "2026-12-01T09:42:00+07:00"
+}
+```
+**FE (`pengguna/orang-tua/page.tsx`):**
+- Payload (±baris 197): tambahkan `relation: form.relation`, `email: form.email || null`, dan `student_ids: [...]` dari fitur "+ Tautkan Anak / Siswa Lain".
+- Mapping (±baris 121–135): `additionalChildren: item.additional_children_count ?? 0`. `is_logged_in`, `last_login_at`, dan `last_activity_at` sekarang dikirim backend, jadi fallback ke `audit-logs?per_page=100` tidak diperlukan lagi.
+- Modal edit (±baris 267): isi `relation` dari `selected.relation`, jangan hardcode `"Ayah Kandung"`.
+- `GET /admin/teachers` juga kini mengembalikan `is_logged_in`, `last_login_at`, dan `last_activity_at`.
+
+### 7.3 Dashboard orang tua multi-anak
+`GET /parent/dashboard?student_id=9` (opsional; default anak utama; anak yang tidak tertaut → `403`). Respons menambah:
+```json
+"children": [
+  { "id": 7, "name": "…", "nisn": "…", "class_room": { "id": 2, "name": "VIII A" }, "relation": "Ayah Kandung", "is_primary": true,  "is_selected": true },
+  { "id": 9, "name": "…", "nisn": "…", "class_room": { "id": 5, "name": "VII B" },  "relation": "Ayah Kandung", "is_primary": false, "is_selected": false }
+]
+```
+FE dapat menampilkan pemilih anak jika `children.length > 1`.
+
+### 7.4 Status "Terkunci"
+"Terkunci" = `user.is_active === false`. FE sudah memetakan ini ke kategori "Terkunci" di daftar Siswa, Guru, dan Orang Tua.
+
+```
+PUT /api/admin/users/{user_id}/lock      Body: { "locked": true }   → kunci
+                                          Body: { "locked": false }  → buka kunci
+```
+- `user_id` = `item.user.id` (bukan id siswa/guru/orang tua).
+- Mengunci akun menolak login dan **mencabut semua sesi aktif**. Akun admin tidak bisa dikunci (`422`).
+- **Reset password** (`POST /admin/{students|teachers|parents}/{id}/reset-password`) kini **juga membuka kunci**, sesuai tombol "Buka Kunci" di daftar siswa yang membuka modal reset.
+- Ringkasan `GET /admin/students` menambah `summary.locked_students`.
+
+**FE:** label status boleh diganti dari "Nonaktif" ke "Terkunci" (`item.user.is_active === false`). Tambahkan aksi "Kunci akun" bila diinginkan.
+
+---
+
+## 8. #6 — Ringkasan Laporan Nilai per Mapel
+
+`GET /api/admin/grades/report` menambah (filter yang sama berlaku):
+- `submissions[].teacher_employee_no` → NIP guru
+- `course_summaries[]` → satu baris per course (mapel × rombel):
+
+```json
+{
+  "course_id": 14, "course_name": "Matematika VIII A",
+  "subject_id": 2, "subject_name": "Matematika",
+  "class_room_id": 5, "class_room_name": "VIII A", "grade_level": 8,
+  "academic_year_id": 3, "academic_year_name": "2026/2027",
+  "teacher_id": 4, "teacher_name": "Sri Wahyuni", "teacher_employee_no": "198701012010012001",
+  "modules_count": 12,
+  "assessments_count": 6,
+  "active_assessments_count": 2,
+  "students_count": 32,
+  "average_progress_percent": 64.5
+}
+```
+- `modules_count` = materi (modul) yang **dipublikasikan** dan terlihat di rombel tersebut, termasuk materi multi-rombel.
+- `active_assessments_count` = asesmen terpublikasi yang sedang dalam jadwal (`start_at ≤ sekarang ≤ end_at`, atau tanpa batas).
+- `average_progress_percent` = rata-rata % materi selesai per siswa; `null` jika belum ada siswa/materi.
+
+**FE (`laporan/nilai/page.tsx`, ±baris 268):** kolom Modul, Asesmen Aktif, Rata-rata Progres, dan sub-teks NIP bisa diambil dari `course_summaries`. Cocokkan dengan baris tabel via `subject_name` + `class_room_name` (atau `course_id`).
+
+---
+
+## 9. #7 & #8 — Tidak perlu tindakan
+Ekspor CSV guru (kelas, materi, per asesmen) dan "Unduh Lembar Hasil (PDF)" siswa sudah berfungsi di browser. Backend tetap menyediakan ekspor `.xlsx` resmi (rekap nilai mapel & buku nilai). Endpoint server baru hanya diperlukan jika ada kebutuhan format resmi atau data besar.
+
+---
+
+## 10. File backend yang berubah
 
 | File | Perubahan |
 |---|---|
-| `routes/api.php` | Grup `parent/*`: `GET dashboard` + **baru** `PUT/PATCH profile` |
-| `app/Http/Controllers/Api/ParentController.php` | **Baru** `updateProfile()` |
-| `app/Http/Controllers/Api/AdminController.php` | `students()` & `student()` menerima `gender` (+ normalisasi label → `L`/`P`) |
-| `docs/API_CONTRACT.md` | Kontrak `admin/students` & `parent/profile` diperbarui |
-
-Tidak ada migration baru. Kolom `parents.phone` dan `students.gender` sudah ada di database.
+| `routes/api.php` | `parent/profile`, `admin/teachers/import`, `admin/academic-years/{id}/promote`, `admin/users/{user}/lock` |
+| `app/Http/Controllers/Api/ParentController.php` | `updateProfile()`; dashboard multi-anak (`children`, `?student_id=`) |
+| `app/Http/Controllers/Api/AdminController.php` | `gender`; parent `relation`/`email`/`student_ids`; `is_logged_in` guru & orang tua; `setUserLock()`; reset password membuka kunci; `importTeachers()`; `promote()`; `capacity`; `course_summaries` |
+| `app/Http/Controllers/Api/StudentController.php` | Validasi rombel penuh saat siswa memilih rombel |
+| `app/Services/LoginActivityService.php` | **Baru**: indikator login dipakai bersama |
+| `app/Services/ClassPromotionService.php` | **Baru**: logika kenaikan kelas |
+| `app/Services/GradeReportService.php` | `courseSummaries()`, `teacher_employee_no` |
+| `app/Imports/TeachersImport.php` | **Baru**: impor guru CSV/XLSX |
+| `app/Imports/StudentsImport.php` | Kolom `jenis_kelamin`, cek kapasitas |
+| `app/Models/ClassRoom.php`, `app/Models/ParentProfile.php` | `capacity`; pivot `relationship` |
+| `database/migrations/2026_12_01_000000_add_capacity_to_class_rooms_table.php` | **Baru**: `class_rooms.capacity` |
+| `docs/API_CONTRACT.md` | Kontrak diperbarui |

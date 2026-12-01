@@ -11,5 +11,5 @@ class ParentProfile extends Model
 
     public function user() { return $this->belongsTo(User::class); }
     public function student() { return $this->belongsTo(Student::class); }
-    public function students() { return $this->belongsToMany(Student::class, 'parent_student'); }
+    public function students() { return $this->belongsToMany(Student::class, 'parent_student')->withPivot('relationship'); }
 }

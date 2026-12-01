@@ -9,6 +9,7 @@ class ClassRoom extends Model
     protected $fillable = [
         'name',
         'grade_level',
+        'capacity',
         'is_active',
         'academic_year_id',
         'homeroom_teacher_id',
@@ -19,6 +20,7 @@ class ClassRoom extends Model
     protected function casts(): array
     {
         return [
+            'capacity' => 'integer',
             'is_active' => 'boolean',
             'is_deleted' => 'boolean',
         ];
@@ -27,6 +29,20 @@ class ClassRoom extends Model
     public function students()
     {
         return $this->hasMany(Student::class);
+    }
+
+    /** Active students currently in this rombel. */
+    public function activeStudentsCount(): int
+    {
+        return $this->students()->where('is_deleted', false)->count();
+    }
+
+    /** False when a capacity is set and adding $extra students would exceed it. */
+    public function hasRoomFor(int $extra = 1): bool
+    {
+        $capacity = $this->getAttribute('capacity');
+
+        return $capacity === null || $this->activeStudentsCount() + $extra <= (int) $capacity;
     }
 
     public function academicYear()

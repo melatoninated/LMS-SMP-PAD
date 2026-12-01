@@ -30,6 +30,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::middleware(['force.password', 'role:admin'])->prefix('admin')->group(function () {
         Route::get('dashboard', [AdminController::class, 'dashboard']);
         Route::match(['get', 'post'], 'teachers', [AdminController::class, 'teachers']);
+        Route::post('teachers/import', [AdminController::class, 'importTeachers']);
         Route::match(['put', 'patch', 'delete'], 'teachers/{teacher}', [AdminController::class, 'teacher']);
         Route::post('teachers/{teacher}/reset-password', [AdminController::class, 'resetTeacherPassword']);
         Route::match(['get', 'post'], 'students', [AdminController::class, 'students']);
@@ -44,6 +45,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::match(['get', 'post'], 'academic-years', [AdminController::class, 'academicYears']);
         Route::match(['put', 'patch', 'delete'], 'academic-years/{academicYear}', [AdminController::class, 'academicYear']);
         Route::post('academic-years/{academicYear}/activate', [AdminController::class, 'activate']);
+        Route::post('academic-years/{academicYear}/promote', [AdminController::class, 'promote']);
+        Route::match(['put', 'patch'], 'users/{user}/lock', [AdminController::class, 'setUserLock']);
         Route::match(['get', 'post'], 'subjects', [AdminController::class, 'subjects']);
         Route::match(['put', 'patch', 'delete'], 'subjects/{subject}', [AdminController::class, 'subject']);
         Route::match(['get', 'post'], 'teaching-assignments', [AdminController::class, 'teachingAssignments']);

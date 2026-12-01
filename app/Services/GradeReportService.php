@@ -199,6 +199,73 @@ class GradeReportService
         ];
     }
 
+    /**
+     * Per-course learning summary for the admin "Ringkasan Pembelajaran per
+     * Mata Pelajaran" table: published materials ("modul"), active assessments,
+     * average material progress of the course's students, teacher NIP.
+     */
+    public function courseSummaries(array $filters = []): Collection
+    {
+        $groups = app(CourseGroupService::class);
+        $classRoomIds = $filters['class_room_ids'] ?? [];
+        $courseIds = $filters['course_ids'] ?? [];
+        $now = now();
+
+        $courses = Course::query()
+            ->where('is_deleted', false)
+            ->with(['teacher.user:id,name', 'classRoom:id,name,grade_level', 'teachingAssignment.subject:id,name', 'academicYear:id,name'])
+            ->when(! empty($filters['academic_year_id']), fn (Builder $q) => $q->where('academic_year_id', $filters['academic_year_id']))
+            ->when(! empty($filters['teacher_id']), fn (Builder $q) => $q->where('teacher_id', $filters['teacher_id']))
+            ->when(! empty($filters['subject_id']), fn (Builder $q) => $q->whereHas('teachingAssignment', fn (Builder $ta) => $ta->where('subject_id', $filters['subject_id'])))
+            ->when($classRoomIds !== [], fn (Builder $q) => $q->whereIn('class_room_id', $classRoomIds))
+            ->when($courseIds !== [], fn (Builder $q) => $q->whereIn('id', $courseIds))
+            ->get();
+
+        return $courses->map(function (Course $course) use ($groups, $now) {
+            $materialIds = $groups->visibleMaterials($course)->keys();
+            $assessments = $groups->visibleAssessments($course);
+            $activeAssessments = $assessments->filter(fn ($a) => ($a->start_at === null || $a->start_at <= $now)
+                && ($a->end_at === null || $a->end_at >= $now));
+            $studentIds = $groups->studentsForCourse($course)->pluck('id');
+
+            $averageProgress = null;
+            if ($studentIds->isNotEmpty() && $materialIds->isNotEmpty()) {
+                $completed = \Illuminate\Support\Facades\DB::table('material_progress')
+                    ->whereIn('student_id', $studentIds)
+                    ->whereIn('material_id', $materialIds)
+                    ->selectRaw('student_id, count(*) as done')
+                    ->groupBy('student_id')
+                    ->pluck('done', 'student_id');
+                $total = $materialIds->count();
+                $averageProgress = round($studentIds->avg(fn ($id) => min(100, ((int) ($completed[$id] ?? 0)) / $total * 100)), 2);
+            }
+
+            $subject = $course->teachingAssignment?->subject;
+
+            return [
+                'course_id' => $course->id,
+                'course_name' => $course->name,
+                'subject_id' => $subject?->id,
+                'subject_name' => $subject?->name ?? $course->name,
+                'class_room_id' => $course->classRoom?->id,
+                'class_room_name' => $course->classRoom?->name,
+                'grade_level' => $course->classRoom?->grade_level ?? $course->target_grade,
+                'academic_year_id' => $course->academic_year_id,
+                'academic_year_name' => $course->academicYear?->name,
+                'teacher_id' => $course->teacher_id,
+                'teacher_name' => $course->teacher?->user?->name,
+                'teacher_employee_no' => $course->teacher?->employee_no,
+                'modules_count' => $materialIds->count(),
+                'assessments_count' => $assessments->count(),
+                'active_assessments_count' => $activeAssessments->count(),
+                'students_count' => $studentIds->count(),
+                'average_progress_percent' => $averageProgress,
+            ];
+        })
+            ->sortBy([['grade_level', 'asc'], ['class_room_name', 'asc'], ['subject_name', 'asc']])
+            ->values();
+    }
+
     public function formatRow(Submission $submission): array
     {
         $assessment = $submission->assessment;
@@ -229,6 +296,7 @@ class GradeReportService
             'owner_course_id' => $course?->id,
             'teacher_id' => $course?->teacher_id,
             'teacher_name' => $course?->teacher?->user?->name,
+            'teacher_employee_no' => $course?->teacher?->employee_no,
             'assessment_id' => $assessment?->id,
             'assessment_title' => $assessment?->title,
             'assessment_type' => $assessment?->assessment_type,

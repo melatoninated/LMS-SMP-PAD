@@ -6,6 +6,7 @@ use App\Exports\AuditLogsExport;
 use App\Exports\GradesExport;
 use App\Http\Controllers\Controller;
 use App\Imports\StudentsImport;
+use App\Imports\TeachersImport;
 use App\Models\AcademicYear;
 use App\Models\AuditLog;
 use App\Models\ClassRoom;
@@ -19,9 +20,12 @@ use App\Models\TeachingAssignment;
 use App\Models\User;
 use App\Services\AcademicYearService;
 use App\Services\ActivityReportService;
+use App\Services\ClassPromotionService;
 use App\Services\GradeReportService;
+use App\Services\LoginActivityService;
 use App\Services\NotificationService;
 use App\Services\StudentUpdateService;
+use App\Support\SchemaColumns;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -51,6 +55,106 @@ class AdminController extends Controller
         $request->merge(['gender' => $value]);
     }
 
+    private function assertClassHasRoom($classRoomId): void
+    {
+        if (empty($classRoomId)) {
+            return;
+        }
+        $class = ClassRoom::find($classRoomId);
+        if ($class !== null && ! $class->hasRoomFor()) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'class_room_id' => ["Rombel {$class->name} sudah penuh (kapasitas {$class->capacity} siswa)."],
+            ]);
+        }
+    }
+
+    /** Relation labels shown in the admin UI; stored in parent_student.relationship. */
+    private const PARENT_RELATIONS = ['Ayah Kandung', 'Ibu Kandung', 'Wali Murid', 'Orang Tua'];
+
+    private function validateParent(Request $request, ?ParentProfile $parent = null): array
+    {
+        if ($request->has('relation') && is_string($relation = $request->input('relation'))) {
+            $key = strtolower(trim($relation));
+            $request->merge(['relation' => match ($key) {
+                '' => null,
+                'ayah', 'ayah kandung', 'father' => 'Ayah Kandung',
+                'ibu', 'ibu kandung', 'mother' => 'Ibu Kandung',
+                'wali', 'wali murid', 'guardian' => 'Wali Murid',
+                'orang tua' => 'Orang Tua',
+                default => $relation,
+            }]);
+        }
+        if ($request->has('email') && $request->input('email') === '') {
+            $request->merge(['email' => null]);
+        }
+
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'student_id' => ['required', 'exists:students,id', $parent
+                ? Rule::unique('parents', 'student_id')->ignore($parent->id)
+                : Rule::unique('parents', 'student_id')],
+            'student_ids' => ['sometimes', 'nullable', 'array', 'max:10'],
+            'student_ids.*' => ['integer', 'distinct', Rule::exists('students', 'id')->where('is_deleted', false)],
+            'relation' => ['sometimes', 'nullable', Rule::in(self::PARENT_RELATIONS)],
+            'email' => ['sometimes', 'nullable', 'email', 'max:255', $parent
+                ? Rule::unique('users', 'email')->ignore($parent->user_id)
+                : Rule::unique('users', 'email')],
+            'phone' => ['nullable', 'string', 'max:50'],
+            'address' => ['nullable', 'string'],
+        ], [
+            'student_id.unique' => 'Siswa ini sudah menjadi anak utama dari akun orang tua lain.',
+            'relation.in' => 'Hubungan harus Ayah Kandung, Ibu Kandung, atau Wali Murid.',
+            'email.unique' => 'Email sudah dipakai akun lain.',
+        ]);
+
+        return $data;
+    }
+
+    /**
+     * Primary child (parents.student_id, also the login username) + additional
+     * children, all kept in parent_student with the relation label.
+     * On update, omitted student_ids/relation keep the current values.
+     */
+    private function syncParentChildren(ParentProfile $parent, int $primaryId, array $data): void
+    {
+        $current = $parent->students()->get();
+        $relation = $data['relation']
+            ?? $current->firstWhere('id', $primaryId)?->pivot?->relationship
+            ?? $current->first()?->pivot?->relationship
+            ?? 'Orang Tua';
+
+        $childIds = array_key_exists('student_ids', $data)
+            ? collect($data['student_ids'] ?? [])
+            : $current->pluck('id');
+
+        $sync = $childIds->push($primaryId)
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->mapWithKeys(fn (int $id) => [$id => ['relationship' => $relation]])
+            ->all();
+
+        $parent->students()->sync($sync);
+    }
+
+    private function parentRelations(): array
+    {
+        return ['user', 'student.user', 'student.classRoom', 'students' => fn ($q) => $q->where('students.is_deleted', false)->with('user', 'classRoom')];
+    }
+
+    private function decorateParent(ParentProfile $parent): ParentProfile
+    {
+        $children = $parent->students;
+        $primary = $children->firstWhere('id', $parent->student_id);
+
+        $parent->setAttribute('relation', $primary?->pivot?->relationship ?? $children->first()?->pivot?->relationship ?? 'Orang Tua');
+        $parent->setAttribute('student_ids', $children->pluck('id')->values());
+        $parent->setAttribute('children_count', $children->count());
+        $parent->setAttribute('additional_children_count', $children->where('id', '!=', $parent->student_id)->count());
+        $parent->setAttribute('is_locked', $parent->user?->is_active === false);
+
+        return $parent;
+    }
+
     public function dashboard()
     {
         return response()->json(['data' => [
@@ -70,7 +174,10 @@ class AdminController extends Controller
     public function teachers(Request $request)
     {
         if ($request->isMethod('get')) {
-            return response()->json(['data' => Teacher::where('is_deleted', false)->with('user')->get()]);
+            $teachers = Teacher::where('is_deleted', false)->with('user')->get();
+            app(LoginActivityService::class)->attach($teachers);
+
+            return response()->json(['data' => $teachers]);
         }
 
         $data = $request->validate([
@@ -100,69 +207,15 @@ class AdminController extends Controller
     {
         if ($request->isMethod('get')) {
             $students = Student::where('is_deleted', false)->with(['user', 'classRoom'])->get();
-            $userIds = $students->pluck('user_id')->filter()->unique()->values();
-
-            $now = now();
-            $tokenStats = $userIds->isEmpty()
-                ? collect()
-                : DB::table('personal_access_tokens')
-                    ->select('tokenable_id')
-                    ->selectRaw('SUM(CASE WHEN expires_at IS NULL OR expires_at > ? THEN 1 ELSE 0 END) as active_tokens_count', [$now])
-                    ->selectRaw('MAX(COALESCE(last_used_at, created_at)) as last_token_activity_at')
-                    ->selectRaw('MAX(created_at) as last_token_created_at')
-                    ->where('tokenable_type', User::class)
-                    ->whereIn('tokenable_id', $userIds)
-                    ->groupBy('tokenable_id')
-                    ->get()
-                    ->keyBy('tokenable_id');
-
-            $auditStats = $userIds->isEmpty()
-                ? collect()
-                : DB::table('audit_logs')
-                    ->select('user_id')
-                    ->selectRaw('MAX(created_at) as last_audit_at')
-                    ->selectRaw("MAX(CASE WHEN event IN ('api_login', 'login') AND status = ? THEN created_at END) as last_login_at", [AuditLog::STATUS_SUCCESS])
-                    ->whereIn('user_id', $userIds)
-                    ->groupBy('user_id')
-                    ->get()
-                    ->keyBy('user_id');
-
-            $activeLoginCount = 0;
-            $mustChangePasswordCount = 0;
-
-            $students->each(function (Student $student) use ($tokenStats, $auditStats, &$activeLoginCount, &$mustChangePasswordCount) {
-                $token = $tokenStats->get($student->user_id);
-                $audit = $auditStats->get($student->user_id);
-
-                $isLoggedIn = $token !== null && (int) $token->active_tokens_count > 0;
-                if ($isLoggedIn) {
-                    $activeLoginCount++;
-                }
-
-                if ($student->user?->must_change_password) {
-                    $mustChangePasswordCount++;
-                }
-
-                $lastLoginRaw = $audit?->last_login_at ?? $token?->last_token_created_at;
-                $lastActivityCandidates = array_filter([
-                    $token?->last_token_activity_at,
-                    $audit?->last_audit_at,
-                ]);
-                $lastActivityRaw = empty($lastActivityCandidates)
-                    ? null
-                    : collect($lastActivityCandidates)->map(fn ($ts) => Carbon::parse($ts))->max();
-
-                $student->setAttribute('is_logged_in', $isLoggedIn);
-                $student->setAttribute('last_login_at', $lastLoginRaw ? Carbon::parse($lastLoginRaw)->toIso8601String() : null);
-                $student->setAttribute('last_activity_at', $lastActivityRaw?->toIso8601String());
-            });
+            $activeLoginCount = app(LoginActivityService::class)->attach($students);
 
             return response()->json([
                 'data' => $students,
                 'summary' => [
                     'total_students' => $students->count(),
                     'active_login_students' => $activeLoginCount,
-                    'must_change_password_students' => $mustChangePasswordCount,
+                    'must_change_password_students' => $students->filter(fn (Student $s) => (bool) $s->user?->must_change_password)->count(),
+                    'locked_students' => $students->filter(fn (Student $s) => $s->user?->is_active === false)->count(),
                 ],
             ]);
         }
@@ -176,6 +229,8 @@ class AdminController extends Controller
             'class_room_id' => ['nullable', 'exists:class_rooms,id'],
             'gender' => ['nullable', 'in:L,P'],
         ], self::GENDER_MESSAGES);
+
+        $this->assertClassHasRoom($data['class_room_id'] ?? null);
 
         $student = DB::transaction(function () use ($data) {
             $name = $data['name'];
@@ -214,7 +269,7 @@ class AdminController extends Controller
     public function resetStudentPassword(Student $student)
     {
         $this->ensureNotDeleted($student);
-        $student->user->update(['password' => $student->birth_date->format('dmY'), 'must_change_password' => true]);
+        $student->user->update(['password' => $student->birth_date->format('dmY'), 'must_change_password' => true, 'is_active' => true]);
 
         return response()->json(['message' => 'Password siswa direset ke tanggal lahir (DDMMYYYY).']);
     }
@@ -225,7 +280,7 @@ class AdminController extends Controller
         $defaultPassword = filled($teacher->employee_no) && strlen($teacher->employee_no) >= 8
             ? $teacher->employee_no
             : 'GuruDev!2026';
-        $teacher->user->update(['password' => $defaultPassword, 'must_change_password' => true]);
+        $teacher->user->update(['password' => $defaultPassword, 'must_change_password' => true, 'is_active' => true]);
 
         return response()->json(['message' => 'Password guru berhasil direset ke password default dan wajib diganti saat login berikutnya.']);
     }
@@ -235,9 +290,54 @@ class AdminController extends Controller
         $this->ensureNotDeleted($parent);
         $student = $parent->student ?? $parent->students()->first();
         abort_if($student === null, 422, 'Akun orang tua belum terhubung ke siswa.');
-        $parent->user->update(['password' => $student->birth_date->format('dmY'), 'must_change_password' => true]);
+        $parent->user->update(['password' => $student->birth_date->format('dmY'), 'must_change_password' => true, 'is_active' => true]);
 
         return response()->json(['message' => 'Password orang tua direset ke tanggal lahir anak (DDMMYYYY).']);
+    }
+
+    /**
+     * Lock ("Terkunci") or unlock a teacher/student/parent account.
+     * Locked = users.is_active false: login is refused and all tokens are revoked.
+     */
+    public function setUserLock(Request $request, User $user)
+    {
+        abort_if($user->is_deleted, 404);
+        abort_if($user->role === 'admin', 422, 'Akun admin tidak dapat dikunci dari sini.');
+
+        $data = $request->validate(['locked' => ['required', 'boolean']]);
+        $locked = (bool) $data['locked'];
+
+        DB::transaction(function () use ($user, $locked) {
+            $user->update(['is_active' => ! $locked]);
+            if ($locked) {
+                $user->tokens()->delete();
+            }
+        });
+
+        return response()->json([
+            'data' => $user->fresh()->only(['id', 'name', 'username', 'role', 'is_active', 'must_change_password']) + ['is_locked' => $locked],
+            'message' => $locked ? 'Akun berhasil dikunci.' : 'Kunci akun berhasil dibuka.',
+        ]);
+    }
+
+    public function importTeachers(Request $request)
+    {
+        $request->validate(['file' => ['required', 'file', 'mimes:csv,txt,xlsx', 'max:10240']]);
+        $file = $request->file('file');
+        $import = new TeachersImport(TeachersImport::detectDelimiter($file->getRealPath()));
+        $type = in_array(strtolower($file->getClientOriginalExtension()), ['csv', 'txt'], true) ? \Maatwebsite\Excel\Excel::CSV : null;
+        Excel::import($import, $file, null, $type);
+        if ($import->failures) {
+            return response()->json([
+                'message' => 'Impor dibatalkan; tidak ada data yang disimpan.',
+                'failures' => $import->failures,
+            ], 422);
+        }
+        if ($import->imported === 0) {
+            return response()->json(['message' => 'Berkas tidak berisi data guru.', 'failures' => []], 422);
+        }
+
+        return response()->json(['message' => 'Impor berhasil.', 'imported' => $import->imported], 201);
     }
 
     public function importStudents(Request $request)
@@ -257,45 +357,58 @@ class AdminController extends Controller
     public function parents(Request $request)
     {
         if ($request->isMethod('get')) {
-            return response()->json(['data' => ParentProfile::where('is_deleted', false)->with('user', 'student.user')->get()]);
+            $parents = ParentProfile::where('is_deleted', false)
+                ->with(['user', 'student.user', 'student.classRoom', 'students' => fn ($q) => $q->where('students.is_deleted', false)->with('user', 'classRoom')])
+                ->get();
+            app(LoginActivityService::class)->attach($parents);
+            $parents->each(fn (ParentProfile $parent) => $this->decorateParent($parent));
+
+            return response()->json(['data' => $parents]);
         }
 
-        $data = $request->validate([
-            'name' => ['required'],
-            'phone' => ['nullable'],
-            'address' => ['nullable'],
-            'student_id' => ['required', 'exists:students,id', 'unique:parents,student_id'],
-        ]);
-        $user = User::create([
-            'name' => $data['name'],
-            'username' => Student::findOrFail($data['student_id'])->nisn,
-            'password' => Student::findOrFail($data['student_id'])->birth_date->format('dmY'),
-            'role' => 'parent',
-            'must_change_password' => true,
-        ]);
-        $parent = ParentProfile::create([
-            'user_id' => $user->id,
-            'student_id' => $data['student_id'],
-            'phone' => $data['phone'] ?? null,
-            'address' => $data['address'] ?? null,
-        ]);
-        $parent->students()->sync([$data['student_id']]);
+        $data = $this->validateParent($request);
+        $student = Student::where('is_deleted', false)->findOrFail($data['student_id']);
 
-        return response()->json(['data' => $parent->load('user', 'students.user')], 201);
+        $parent = DB::transaction(function () use ($data, $student) {
+            $user = User::create([
+                'name' => $data['name'],
+                'username' => $student->nisn,
+                'email' => $data['email'] ?? null,
+                'password' => $student->birth_date->format('dmY'),
+                'role' => 'parent',
+                'must_change_password' => true,
+            ]);
+            $parent = ParentProfile::create([
+                'user_id' => $user->id,
+                'student_id' => $student->id,
+                'phone' => $data['phone'] ?? null,
+                'address' => $data['address'] ?? null,
+            ]);
+            $this->syncParentChildren($parent, $student->id, $data);
+
+            return $parent;
+        });
+
+        return response()->json(['data' => $this->decorateParent($parent->fresh($this->parentRelations()))], 201);
     }
 
     public function classes(Request $request)
     {
         if ($request->isMethod('get')) {
-            return response()->json(['data' => ClassRoom::where('is_deleted', false)->with('homeroomTeacher.user:id,name')->withCount('students')->orderBy('grade_level')->orderBy('name')->get()]);
+            return response()->json(['data' => ClassRoom::where('is_deleted', false)
+                ->with('homeroomTeacher.user:id,name')
+                ->withCount(['students', 'students as active_students_count' => fn ($q) => $q->where('is_deleted', false)])
+                ->orderBy('grade_level')->orderBy('name')->get()]);
         }
 
-        $class = ClassRoom::create($request->validate([
+        $data = $request->validate([
             'name' => ['required', 'unique:class_rooms,name'],
             'grade_level' => ['required', 'integer', 'in:7,8,9'],
             'academic_year_id' => ['required', 'exists:academic_years,id'],
+            'capacity' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:100'],
             'homeroom_teacher_id' => ['nullable', Rule::exists('teachers', 'id')->where(fn ($q) => $q->where('is_deleted', false))],
-        ]));
+        ]);
+        $class = ClassRoom::create(SchemaColumns::filter('class_rooms', $data, ['capacity']));
 
         return response()->json(['data' => $class->load('homeroomTeacher.user:id,name')], 201);
     }
@@ -312,6 +425,26 @@ class AdminController extends Controller
         ]));
 
         return response()->json(['data' => $year], 201);
+    }
+
+    /**
+     * Proses Kenaikan Kelas. dry_run (default true) only returns the plan.
+     * The year must be the active one, matching the student self-update rule.
+     */
+    public function promote(Request $request, AcademicYear $academicYear, ClassPromotionService $promotion)
+    {
+        $this->ensureNotDeleted($academicYear);
+        $data = $request->validate(['dry_run' => ['sometimes', 'boolean']]);
+        abort_unless($academicYear->is_active, 422, 'Aktifkan tahun ajaran ini terlebih dahulu sebelum memproses kenaikan kelas.');
+
+        $result = $promotion->run($academicYear, (bool) ($data['dry_run'] ?? true));
+
+        return response()->json([
+            'data' => $result,
+            'message' => $result['dry_run']
+                ? 'Pratinjau kenaikan kelas: '.$result['summary']['promoted'].' siswa akan dipindahkan.'
+                : 'Kenaikan kelas diproses: '.$result['summary']['promoted'].' siswa dipindahkan.',
+        ]);
     }
 
     public function activate(AcademicYear $academicYear, AcademicYearService $service)
@@ -357,6 +490,9 @@ class AdminController extends Controller
             // "sometimes": older clients that omit gender keep the stored value.
             'gender' => ['sometimes', 'nullable', 'in:L,P'],
         ], self::GENDER_MESSAGES);
+        if (! empty($data['class_room_id']) && (int) $data['class_room_id'] !== (int) $student->class_room_id) {
+            $this->assertClassHasRoom($data['class_room_id']);
+        }
         DB::transaction(function () use ($student, $data) {
             $student->user->update(['name' => $data['name'], 'username' => $data['nisn']]);
             $student->update(collect($data)->except('name')->all());
@@ -380,31 +516,38 @@ class AdminController extends Controller
         if ($request->isMethod('delete')) {
             return $this->softDelete($parent, $parent->user);
         }
-        $data = $request->validate([
-            'name' => ['required', 'string', 'max:255'],
-            'student_id' => ['required', 'exists:students,id', Rule::unique('parents', 'student_id')->ignore($parent->id)],
-            'phone' => ['nullable', 'string', 'max:50'], 'address' => ['nullable', 'string'],
-        ]);
+        $data = $this->validateParent($request, $parent);
         $student = Student::where('is_deleted', false)->findOrFail($data['student_id']);
         DB::transaction(function () use ($parent, $student, $data) {
-            $parent->user->update(['name' => $data['name'], 'username' => $student->nisn]);
+            $userData = ['name' => $data['name'], 'username' => $student->nisn];
+            if (array_key_exists('email', $data)) {
+                $userData['email'] = $data['email'];
+            }
+            $parent->user->update($userData);
             $parent->update(['student_id' => $student->id, 'phone' => $data['phone'] ?? null, 'address' => $data['address'] ?? null]);
-            $parent->students()->sync([$student->id]);
+            $this->syncParentChildren($parent, $student->id, $data);
         });
-        return response()->json(['data' => $parent->fresh(['user', 'student.user'])]);
+        return response()->json(['data' => $this->decorateParent($parent->fresh($this->parentRelations()))]);
     }
 
     public function classRoom(Request $request, ClassRoom $classRoom)
     {
         $this->ensureNotDeleted($classRoom);
         if ($request->isMethod('delete')) return $this->softDelete($classRoom);
-        $classRoom->update($request->validate([
+        $data = $request->validate([
             'name' => ['required', Rule::unique('class_rooms', 'name')->ignore($classRoom->id)],
             'grade_level' => ['required', 'integer', 'in:7,8,9'],
             'academic_year_id' => ['required', 'exists:academic_years,id'],
             'is_active' => ['sometimes', 'boolean'],
+            'capacity' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:100'],
             'homeroom_teacher_id' => ['sometimes', 'nullable', Rule::exists('teachers', 'id')->where(fn ($q) => $q->where('is_deleted', false))],
-        ]));
+        ]);
+        if (isset($data['capacity']) && $data['capacity'] < ($filled = $classRoom->activeStudentsCount())) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'capacity' => ["Kapasitas tidak boleh lebih kecil dari jumlah siswa saat ini ({$filled})."],
+            ]);
+        }
+        $classRoom->update(SchemaColumns::filter('class_rooms', $data, ['capacity']));
         return response()->json(['data' => $classRoom->fresh('homeroomTeacher.user:id,name')]);
     }
 
@@ -707,7 +850,9 @@ class AdminController extends Controller
     {
         $filters = $reports->validateFilters($request, true);
 
-        return response()->json(['data' => $reports->buildReport($filters)]);
+        return response()->json(['data' => $reports->buildReport($filters) + [
+            'course_summaries' => $reports->courseSummaries($filters),
+        ]]);
     }
 
     public function exportGrades(Request $request, GradeReportService $reports)

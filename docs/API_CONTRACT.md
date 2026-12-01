@@ -65,29 +65,33 @@ All endpoints below require an authenticated `admin`. `DELETE` endpoints perform
 | Method | Endpoint | Purpose | Request fields / constraints | Response |
 | --- | --- | --- | --- | --- |
 | GET | `/admin/dashboard` | Dashboard counts and alerts | — | `data` with counts, `active_year`, classes, alerts |
-| GET | `/admin/teachers` | List active teachers | — | `data`: teachers with `user` |
+| GET | `/admin/teachers` | List active teachers | — | `data`: teachers with `user`, `is_logged_in`, `last_login_at`, `last_activity_at` |
+| POST | `/admin/teachers/import` | Import teachers (all-or-nothing) | multipart `file`: CSV (`,` or `;`) or XLSX, max 10 MB. Header: `nama`, `nip`, `email`, optional `telepon` | `201` `{message, imported}`; `422` `{message, failures[{row, errors[]}]}` |
 | POST | `/admin/teachers` | Create teacher and user | `name`, unique email, `password` + confirmation (min 8), unique `employee_no`; optional `phone` | `201` `data`: teacher with user |
 | PUT | `/admin/teachers/{teacher}` | Update teacher | `name`, unique `email`, unique `employee_no`; optional `phone` | `data`: updated teacher with user |
 | DELETE | `/admin/teachers/{teacher}` | Soft-delete teacher/user | — | `204` |
+| PUT/PATCH | `/admin/users/{user}/lock` | Lock/unlock a teacher, student or parent account ("Terkunci" = `user.is_active: false`) | `locked` boolean | `data`: user + `is_locked`, `message`; locking revokes all tokens; admin accounts → `422`. Any reset-password endpoint also unlocks |
 | GET | `/admin/students` | List active students | — | `data`: students with user and class |
 | POST | `/admin/students` | Create student/user | `name`, unique 10-digit `nisn`, `birth_date`, `cohort_year`; optional existing `class_room_id`, optional `gender` (`L`/`P`; `Laki-laki`/`Perempuan` accepted and stored as `L`/`P`) | `201` `data`: student with user/class |
 | PUT | `/admin/students/{student}` | Update student | `name`, unique 10-digit `nisn`, `birth_date` (`Y-m-d`), `cohort_year`; optional `class_room_id`, optional `gender` (`L`/`P`/`null`; omitted = unchanged) | `data`: updated student |
 | DELETE | `/admin/students/{student}` | Soft-delete student/user | — | `204` |
 | POST | `/admin/students/{student}/reset-password` | Reset student password | — | `200`; password is birth date formatted `DDMMYYYY` |
-| POST | `/admin/students/import` | Import spreadsheet | multipart `file`: required XLSX, max 10 MB | `201` `{message, imported}`; `422` may include `failures` |
-| GET | `/admin/parents` | List active parent profiles | — | `data`: parent, user, student |
-| POST | `/admin/parents` | Create parent/user | `name`, existing unique `student_id`; optional `phone`, `address` | `201` `data`: parent with user/student |
-| PUT | `/admin/parents/{parent}` | Update parent | `name`, existing unique `student_id`; optional `phone`, `address` | `data`: updated parent |
+| POST | `/admin/students/import` | Import spreadsheet | multipart `file`: required XLSX, max 10 MB | `201` `{message, imported}`; `422` may include `failures`. Optional column `jenis_kelamin` (`L`/`P`); a full class (capacity) fails the row |
+| GET | `/admin/parents` | List active parent profiles | — | `data`: parent, `user`, `student` (primary), `students[]` (all linked, with user/class), `relation`, `student_ids`, `children_count`, `additional_children_count`, `is_locked`, `is_logged_in`, `last_login_at`, `last_activity_at` |
+| POST | `/admin/parents` | Create parent/user | `name`, existing unique `student_id` (primary child = login username); optional `student_ids[]` (all linked children, max 10), `relation` (`Ayah Kandung`/`Ibu Kandung`/`Wali Murid`; `ayah`/`ibu`/`wali` accepted), `email` (unique), `phone`, `address` | `201` `data`: parent (same shape as list item) |
+| PUT | `/admin/parents/{parent}` | Update parent | same as POST; omitted `student_ids`/`relation`/`email` keep current values | `data`: updated parent |
 | DELETE | `/admin/parents/{parent}` | Soft-delete parent/user | — | `204` |
-| GET | `/admin/classes` | List active classes | — | `data`: classes with `students_count` and `homeroom_teacher` (teacher + `user.name`, or `null`) |
-| POST | `/admin/classes` | Create class | unique `name`, `grade_level` 7/8/9, existing `academic_year_id`; optional `homeroom_teacher_id` (non-deleted teacher, wali kelas) | `201` `data`: class with `homeroom_teacher` |
-| PUT | `/admin/classes/{classRoom}` | Update class | unique `name`, `grade_level` 7/8/9, existing `academic_year_id`; optional boolean `is_active`; optional nullable `homeroom_teacher_id` | `data`: class with `homeroom_teacher` |
+| GET | `/admin/classes` | List active classes | — | `data`: classes with `capacity` (`null` = unlimited), `students_count`, `active_students_count` and `homeroom_teacher` (teacher + `user.name`, or `null`) |
+| POST | `/admin/classes` | Create class | unique `name`, `grade_level` 7/8/9, existing `academic_year_id`; optional `capacity` (1–100, `null` = unlimited); optional `homeroom_teacher_id` (non-deleted teacher, wali kelas) | `201` `data`: class with `homeroom_teacher` |
+| PUT | `/admin/classes/{classRoom}` | Update class | unique `name`, `grade_level` 7/8/9, existing `academic_year_id`; optional boolean `is_active`; optional `capacity` (not below current active students); optional nullable `homeroom_teacher_id` | `data`: class with `homeroom_teacher` |
 | DELETE | `/admin/classes/{classRoom}` | Soft-delete class | — | `204` |
 | GET | `/admin/academic-years` | List active records | — | `data`: academic years |
 | POST | `/admin/academic-years` | Create academic year | unique `name`, unique integer `start_year` | `201` `data`: year |
 | PUT | `/admin/academic-years/{academicYear}` | Update academic year | unique `name` matching `YYYY/YYYY`, unique `start_year` | `data`: year |
 | DELETE | `/admin/academic-years/{academicYear}` | Soft-delete year | — | `204` |
 | POST | `/admin/academic-years/{academicYear}/activate` | Activate year | — | `data`: active year, `message` |
+| POST | `/admin/academic-years/{academicYear}/promote` | Proses kenaikan kelas (year must be active) | optional `dry_run` boolean, default `true` (preview only) | `data`: `dry_run`, `academic_year`, `summary{promoted, already_placed, graduated, unmatched}`, `promoted[]`, `unmatched[{student_id, name, nisn, from_class, expected_grade, reason}]`, `message` |
+| GET | `/admin/grades/report` | Grade report | optional filters `academic_year_id`, `class_room_id(s)`, `subject_id`, `course_id(s)`, `teacher_id`, `assessment_id`, `status` | `data`: `summary`, `recap_by_class`, `submissions[]` (incl. `teacher_employee_no`), `course_summaries[{course_id, subject_name, class_room_name, teacher_name, teacher_employee_no, modules_count, assessments_count, active_assessments_count, students_count, average_progress_percent}]` |
 | GET | `/admin/subjects` | List active subjects | — | `data`: subjects |
 | POST | `/admin/subjects` | Create subject | unique `code` (max 50), unique `name` (max 255) | `201` `data`: subject |
 | PUT | `/admin/subjects/{subject}` | Update subject | unique `code`, unique `name` | `data`: subject |
@@ -242,10 +246,10 @@ The assessment response deliberately hides the `is_correct` field from question 
 
 | Method | Endpoint | Auth / role | Purpose | Response |
 | --- | --- | --- | --- | --- |
-| GET | `/parent/dashboard` | Authenticated `parent` | View linked child's course progress and submissions | `data`: `student`, `course_progress`, `submissions`, `alerts` |
+| GET | `/parent/dashboard` | Authenticated `parent` | View a linked child's course progress and submissions; optional `?student_id=` picks the child (default primary; not linked → `403`) | `data`: `student`, `children[{id, name, nisn, class_room, relation, is_primary, is_selected}]`, `course_progress`, `submissions`, `alerts` |
 | PUT/PATCH | `/parent/profile` | Authenticated `parent` | Update own WhatsApp/phone number. Body `{ "phone": string \| null }` (key required; non-digits stripped; 8–15 digits; `null`/`""` clears) | `data`: parent profile, `message`; `422` `errors.phone` |
 
-The current implementation reads one `student` relation from the parent profile. Frontend UI should not assume multi-child support from this endpoint.
+Multi-child: a parent account can be linked to several children (`parent_student`). The login username stays the primary child's NISN. Use `children` to render a child switcher and `?student_id=` to load another child.
 
 ## Upload contract
 

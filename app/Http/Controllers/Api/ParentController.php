@@ -15,7 +15,25 @@ class ParentController extends Controller
 {
     public function dashboard(Request $request, GradeReportService $reports, CourseGroupService $groups)
     {
-        $student = $request->user()->parentProfile->student()->with('user', 'classRoom')->firstOrFail();
+        $profile = $request->user()->parentProfile;
+        abort_if($profile === null, 404, 'Profil orang tua tidak ditemukan.');
+
+        // Multi-child: every linked child (primary + parent_student). Optional
+        // ?student_id= selects which child the dashboard shows; default = primary.
+        $children = $profile->students()->where('students.is_deleted', false)->with('user', 'classRoom')->get();
+        if ($profile->student_id !== null && ! $children->contains('id', $profile->student_id)) {
+            $primary = $profile->student()->where('is_deleted', false)->with('user', 'classRoom')->first();
+            if ($primary !== null) {
+                $children->prepend($primary);
+            }
+        }
+        abort_if($children->isEmpty(), 404, 'Akun orang tua belum terhubung ke siswa.');
+
+        $selectedId = $request->query('student_id');
+        if ($selectedId !== null) {
+            abort_unless($children->contains('id', (int) $selectedId), 403, 'Siswa ini tidak terhubung dengan akun Anda.');
+        }
+        $student = $children->firstWhere('id', (int) ($selectedId ?? $profile->student_id)) ?? $children->first();
         $courses = Course::where('is_active', true)->where('is_deleted', false)->get()
             ->filter(fn (Course $course) => app(AssessmentService::class)->canStudentViewCourse($student, $course))
             ->map(function (Course $course) use ($student, $groups) {
@@ -53,6 +71,15 @@ class ParentController extends Controller
 
         return response()->json(['data' => [
             'student' => $student,
+            'children' => $children->map(fn ($child) => [
+                'id' => $child->id,
+                'name' => $child->user?->name,
+                'nisn' => $child->nisn,
+                'class_room' => $child->classRoom ? ['id' => $child->classRoom->id, 'name' => $child->classRoom->name] : null,
+                'relation' => $child->pivot?->relationship ?? 'Orang Tua',
+                'is_primary' => (int) $child->id === (int) $profile->student_id,
+                'is_selected' => (int) $child->id === (int) $student->id,
+            ])->values(),
             'course_progress' => $courses,
             'submissions' => $submissions,
             'alerts' => ['pending_grading' => $submissions->where('status', 'submitted')->count()],

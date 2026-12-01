@@ -657,6 +657,7 @@ class StudentController extends Controller
         $student = $request->user()->student;
         $class = ClassRoom::where('is_active', true)->where('is_deleted', false)->findOrFail($data['class_room_id']);
         abort_unless($class->academic_year_id === $years->active()?->id && $class->grade_level === $years->studentExpectedGrade($student), 422, 'Rombel harus sesuai tingkat dan tahun ajaran aktif.');
+        abort_if((int) $student->class_room_id !== (int) $class->id && ! $class->hasRoomFor(), 422, "Rombel {$class->name} sudah penuh.");
         $previousClass = $student->classRoom?->name;
         DB::transaction(function () use ($student, $class, $years, $previousClass) {
             $student->update(['class_room_id' => $class->id]);

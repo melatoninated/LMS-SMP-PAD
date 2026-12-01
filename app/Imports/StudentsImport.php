@@ -18,6 +18,9 @@ class StudentsImport implements ToArray, WithHeadingRow
 
     public array $failures = [];
 
+    /** @var array<int, int> rows assigned to each class within this file */
+    private array $pendingPerClass = [];
+
     public function array(array $rows): void
     {
         $validatedRows = [];
@@ -47,9 +50,28 @@ class StudentsImport implements ToArray, WithHeadingRow
             }
             $seenNisn[$row['nisn'] ?? ''] = true;
 
+            $gender = null;
+            if (filled($row['jenis_kelamin'] ?? null)) {
+                $gender = match (strtolower(trim((string) $row['jenis_kelamin']))) {
+                    'l', 'laki-laki', 'laki laki' => 'L',
+                    'p', 'perempuan' => 'P',
+                    default => false,
+                };
+                if ($gender === false) {
+                    $errors[] = 'jenis_kelamin harus L atau P';
+                }
+            }
+
             $class = filled($row['kelas'] ?? null) ? ClassRoom::where('name', $row['kelas'])->first() : null;
             if (filled($row['kelas'] ?? null) && ! $class) {
                 $errors[] = 'kelas tidak ditemukan';
+            }
+
+            if ($class !== null) {
+                $this->pendingPerClass[$class->id] = ($this->pendingPerClass[$class->id] ?? 0) + 1;
+                if (! $class->hasRoomFor($this->pendingPerClass[$class->id])) {
+                    $errors[] = "kelas {$class->name} penuh (kapasitas {$class->capacity})";
+                }
             }
 
             if ($errors) {
@@ -58,7 +80,7 @@ class StudentsImport implements ToArray, WithHeadingRow
                 continue;
             }
 
-            $validatedRows[] = $row + ['_class_id' => $class?->id];
+            $validatedRows[] = $row + ['_class_id' => $class?->id, '_gender' => $gender];
         }
 
         // Any invalid row means no account is written, as required by FR-IMP-01.
@@ -70,7 +92,7 @@ class StudentsImport implements ToArray, WithHeadingRow
             foreach ($validatedRows as $row) {
                 $birthDate = Carbon::parse($row['tanggal_lahir']);
                 $user = User::create(['name' => $row['nama'], 'username' => $row['nisn'], 'password' => $birthDate->format('dmY'), 'role' => 'student', 'must_change_password' => true]);
-                $student = Student::create(['user_id' => $user->id, 'nisn' => $row['nisn'], 'birth_date' => $birthDate, 'cohort_year' => $row['angkatan'], 'class_room_id' => $row['_class_id']]);
+                $student = Student::create(['user_id' => $user->id, 'nisn' => $row['nisn'], 'birth_date' => $birthDate, 'cohort_year' => $row['angkatan'], 'class_room_id' => $row['_class_id'], 'gender' => $row['_gender']]);
                 $parentUser = User::create(['name' => 'Orang Tua '.$row['nama'], 'username' => $row['nisn'], 'password' => $birthDate->format('dmY'), 'role' => 'parent', 'must_change_password' => true]);
                 $parent = ParentProfile::create(['user_id' => $parentUser->id, 'student_id' => $student->id]);
                 $parent->students()->attach($student);
