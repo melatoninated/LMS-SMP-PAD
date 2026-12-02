@@ -416,7 +416,15 @@ class AdminController extends Controller
     public function academicYears(Request $request)
     {
         if ($request->isMethod('get')) {
-            return response()->json(['data' => AcademicYear::where('is_deleted', false)->orderByDesc('start_year')->get()]);
+            // Same counts as GET semesters (academic_year.*_count) so the
+            // "Tahun Ajaran Berjalan" banner shows rombel & siswa too.
+            return response()->json(['data' => AcademicYear::where('is_deleted', false)
+                ->withCount([
+                    'classRooms' => fn ($q) => $q->where('is_deleted', false),
+                    'studentClassHistories as students_count',
+                ])
+                ->orderByDesc('start_year')
+                ->get()]);
         }
 
         $year = AcademicYear::create($request->validate([
@@ -574,6 +582,9 @@ class AdminController extends Controller
         $this->ensureNotDeleted($subject);
         if ($request->isMethod('delete')) return $this->softDelete($subject);
         $subject->update($request->validate(['code' => ['required', 'string', 'max:50', Rule::unique('subjects', 'code')->ignore($subject->id)], 'name' => ['required', 'string', 'max:255', Rule::unique('subjects', 'name')->ignore($subject->id)]]));
+        // Keep teacher course names in sync with the renamed subject.
+        Course::whereIn('teaching_assignment_id', TeachingAssignment::where('subject_id', $subject->id)->select('id'))
+            ->update(['name' => $subject->name]);
         return response()->json(['data' => $subject->fresh()]);
     }
 
@@ -784,7 +795,7 @@ class AdminController extends Controller
         return response()->json(['data' => $semester->load($academicYearRelation)], 201);
     }
 
-    public function semester(Request $request, Semester $semester)
+    public function semester(Request $request, Semester $semester, AcademicYearService $academicYearService)
     {
         $this->ensureNotDeleted($semester);
 
@@ -807,7 +818,21 @@ class AdminController extends Controller
             ->exists();
         abort_if($duplicate, 422, 'Semester tersebut sudah ada untuk tahun ajaran ini.');
 
-        $semester->update($data);
+        DB::transaction(function () use ($semester, $data, $academicYearService) {
+            $semester->update($data);
+
+            // Moving the active semester to another academic year must move the
+            // active year too, otherwise the banner (active year) and the table
+            // (active semester) disagree.
+            if ($semester->is_active) {
+                $academicYear = AcademicYear::where('is_deleted', false)->findOrFail($semester->academic_year_id);
+                if (! $academicYear->is_active) {
+                    $academicYearService->activate($academicYear);
+                    Semester::where('is_deleted', false)->where('id', '!=', $semester->id)->update(['is_active' => false]);
+                    $semester->update(['is_active' => true]);
+                }
+            }
+        });
 
         return response()->json(['data' => $semester->fresh('academicYear:id,name,start_year')]);
     }

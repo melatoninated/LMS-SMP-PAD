@@ -64,7 +64,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('semesters/{semester}/activate', [AdminController::class, 'activateSemester']);
     });
 
-    Route::middleware(['force.password', 'role:teacher'])->prefix('teacher')->group(function () {
+    Route::middleware(['force.password', 'role:teacher', 'semester'])->prefix('teacher')->group(function () {
         Route::get('dashboard', [TeacherController::class, 'dashboard']);
         Route::get('exams', [TeacherController::class, 'exams']);
         Route::get('academic-years', [TeacherController::class, 'academicYears']);
@@ -122,7 +122,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('assessments/{assessment}/remind', [TeacherFeatureController::class, 'remindAssessmentStudents']);
     });
 
-    Route::middleware(['force.password', 'role:student'])->prefix('student')->group(function () {
+    Route::middleware(['force.password', 'role:student', 'semester'])->prefix('student')->group(function () {
         Route::get('dashboard', [StudentController::class, 'dashboard']);
         Route::get('courses', [StudentController::class, 'courses']);
         Route::post('courses/{course}/enroll', [StudentController::class, 'enroll']);

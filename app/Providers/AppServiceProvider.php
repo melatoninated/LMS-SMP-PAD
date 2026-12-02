@@ -14,6 +14,7 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->scoped(\App\Services\CourseGroupService::class);
+        $this->app->scoped(\App\Support\SemesterContext::class);
     }
 
     public function boot(): void

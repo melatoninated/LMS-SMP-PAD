@@ -15,6 +15,7 @@ use App\Models\Semester;
 use App\Models\Student;
 use App\Models\Submission;
 use App\Models\TeachingAssignment;
+use App\Services\AcademicYearService;
 use App\Services\AssessmentService;
 use App\Services\AuditLogger;
 use App\Services\CourseGroupService;
@@ -39,11 +40,7 @@ class TeacherController extends Controller
     {
         $teacher = $request->user()->teacher;
         $yearId = $this->resolveAcademicYearId($request);
-        $activeYear = AcademicYear::where('is_active', true)->where('is_deleted', false)->first();
-        $activeSemester = Semester::where('is_active', true)
-            ->where('is_deleted', false)
-            ->with('academicYear:id,name,start_year')
-            ->first();
+        [$activeYear, $activeSemester] = $this->periodFor($yearId);
 
         // Pending manual grading: submitted / auto-submitted without a final grade
         // (score still null or only a draft), on active courses of this teacher.
@@ -100,11 +97,7 @@ class TeacherController extends Controller
     {
         $teacher = $request->user()->teacher;
         $yearId = $this->resolveAcademicYearId($request);
-        $activeYear = AcademicYear::where('is_active', true)->where('is_deleted', false)->first();
-        $activeSemester = Semester::where('is_active', true)
-            ->where('is_deleted', false)
-            ->with('academicYear:id,name,start_year')
-            ->first();
+        [$activeYear, $activeSemester] = $this->periodFor($yearId);
 
         return response()->json([
             'data' => $this->groupTeacherCourses($this->activeTeacherCourses($teacher, $yearId)),
@@ -212,11 +205,17 @@ class TeacherController extends Controller
             ->where('teacher_id', $request->user()->teacher->id)
             ->with('subject')
             ->findOrFail($data['teaching_assignment_id']);
+        // One course per teaching assignment (admin creates it automatically).
+        abort_if(
+            Course::where('teaching_assignment_id', $assignment->id)->where('is_deleted', false)->exists(),
+            422,
+            'Course untuk penugasan ini sudah ada.'
+        );
         $course = $request->user()->teacher->courses()->create([
             'teaching_assignment_id' => $assignment->id,
             'academic_year_id' => $assignment->academic_year_id,
             'class_room_id' => $assignment->class_room_id,
-            'name' => $data['name'] ?? $assignment->subject->name,
+            'name' => $assignment->subject->name,
             'description' => $data['description'] ?? null,
             'target_grade' => $assignment->grade_level,
         ]);
@@ -311,13 +310,20 @@ class TeacherController extends Controller
     {
         $this->authorize('manage', $course);
 
-        $course->update(
-            $request->validate([
-                'name' => ['required', 'string', 'max:255'],
-                'description' => ['nullable', 'string'],
-                'is_active' => ['sometimes', 'boolean'],
-            ])
-        );
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'description' => ['nullable', 'string'],
+            'is_active' => ['sometimes', 'boolean'],
+        ]);
+
+        // Courses created from an admin teaching assignment keep the subject
+        // name so the teacher portal stays aligned with "Penugasan Guru".
+        $subjectName = $course->teachingAssignment?->subject?->name;
+        if ($subjectName !== null) {
+            $data['name'] = $subjectName;
+        }
+
+        $course->update($data);
 
         return response()->json([
             'data' => $course->fresh(),
@@ -1009,6 +1015,32 @@ class TeacherController extends Controller
      * Academic year used to scope teacher data: `?academic_year_id=` when given,
      * otherwise the active academic year (null = no scoping, e.g. none active).
      */
+    /**
+     * Academic year + semester shown in the period badges: the semester picked
+     * in the selector when it belongs to the resolved year, otherwise that
+     * year's active (or first) semester.
+     *
+     * @return array{0: ?AcademicYear, 1: ?Semester}
+     */
+    private function periodFor(?int $yearId): array
+    {
+        $years = app(AcademicYearService::class);
+        $year = $yearId !== null
+            ? AcademicYear::where('is_deleted', false)->find($yearId)
+            : $years->active();
+
+        $semester = $years->selectedSemester();
+        if ($year !== null && $semester?->academic_year_id !== $year->id) {
+            $semester = Semester::where('academic_year_id', $year->id)
+                ->where('is_deleted', false)
+                ->orderByDesc('is_active')
+                ->orderBy('semester_number')
+                ->first();
+        }
+
+        return [$year, $semester?->load('academicYear:id,name,start_year')];
+    }
+
     private function resolveAcademicYearId(Request $request): ?int
     {
         $data = $request->validate([
@@ -1019,7 +1051,9 @@ class TeacherController extends Controller
             return (int) $data['academic_year_id'];
         }
 
-        return AcademicYear::where('is_active', true)->where('is_deleted', false)->value('id');
+        // Follow the semester picked in the period selector (falls back to the
+        // active semester / active year).
+        return app(AcademicYearService::class)->selectedYearId($request);
     }
 
     /**

@@ -20,6 +20,7 @@ use App\Models\Submission;
 use App\Models\Teacher;
 use App\Models\TeachingSchedule;
 use App\Models\UserNotification;
+use App\Services\AcademicYearService;
 use App\Services\CourseGroupService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -884,7 +885,9 @@ class TeacherFeatureController extends Controller
             return (int) $data['academic_year_id'];
         }
 
-        return AcademicYear::where('is_active', true)->where('is_deleted', false)->value('id');
+        // Follow the semester picked in the period selector (falls back to the
+        // active semester / active year).
+        return app(AcademicYearService::class)->selectedYearId($request);
     }
 
     /**

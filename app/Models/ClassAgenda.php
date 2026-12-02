@@ -2,10 +2,13 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToSemester;
 use Illuminate\Database\Eloquent\Model;
 
 class ClassAgenda extends Model
 {
+    use BelongsToSemester;
+
     protected $fillable = [
         'course_id',
         'class_room_id',
@@ -40,5 +43,12 @@ class ClassAgenda extends Model
     public function teacher()
     {
         return $this->belongsTo(Teacher::class);
+    }
+
+    public function semesterAcademicYearId(): ?int
+    {
+        $yearId = $this->classRoom?->academic_year_id ?? $this->course?->academic_year_id;
+
+        return $yearId !== null ? (int) $yearId : null;
     }
 }

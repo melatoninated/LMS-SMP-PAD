@@ -243,9 +243,8 @@ class DatabaseSeeder extends Seeder
         });
 
         // Link the demo courses to the subject master through a teaching
-        // assignment. Only teaching_assignment_id is set: filling
-        // class_room_id/academic_year_id would narrow student visibility from
-        // "every student at or above target_grade" to a single class.
+        // assignment, copying its rombel and academic year so the teacher
+        // portal matches admin "Penugasan Guru".
         foreach ([
             [$math, 'Matematika', '7A'],
             [$indonesian, 'Bahasa Indonesia', '8A'],
@@ -268,6 +267,11 @@ class DatabaseSeeder extends Seeder
             if ($course->teaching_assignment_id === null) {
                 $course->update(['teaching_assignment_id' => $assignment->id]);
             }
+
+            $course->update([
+                'class_room_id' => $course->class_room_id ?? $assignment->class_room_id,
+                'academic_year_id' => $course->academic_year_id ?? $assignment->academic_year_id,
+            ]);
         }
 
         // =========================

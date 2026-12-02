@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Course;
 use App\Models\Submission;
+use App\Services\AcademicYearService;
 use App\Services\AssessmentService;
 use App\Services\CourseGroupService;
 use App\Services\GradeReportService;
@@ -13,16 +14,16 @@ use Illuminate\Support\Facades\DB;
 
 class ParentController extends Controller
 {
-    public function dashboard(Request $request, GradeReportService $reports, CourseGroupService $groups)
+    public function dashboard(Request $request, GradeReportService $reports, CourseGroupService $groups, AcademicYearService $years)
     {
         $profile = $request->user()->parentProfile;
         abort_if($profile === null, 404, 'Profil orang tua tidak ditemukan.');
 
         // Multi-child: every linked child (primary + parent_student). Optional
         // ?student_id= selects which child the dashboard shows; default = primary.
-        $children = $profile->students()->where('students.is_deleted', false)->with('user', 'classRoom')->get();
+        $children = $profile->students()->where('students.is_deleted', false)->with('user', 'classRoom.academicYear')->get();
         if ($profile->student_id !== null && ! $children->contains('id', $profile->student_id)) {
-            $primary = $profile->student()->where('is_deleted', false)->with('user', 'classRoom')->first();
+            $primary = $profile->student()->where('is_deleted', false)->with('user', 'classRoom.academicYear')->first();
             if ($primary !== null) {
                 $children->prepend($primary);
             }
@@ -69,8 +70,14 @@ class ParentController extends Controller
             $submission->makeHidden('is_draft_grade');
         });
 
+        // The year chip on the parent dashboard reads student.class_room.academic_year
+        // first, then data.academic_year; fall back to the active year when the
+        // child's class has none.
+        $academicYear = $student->classRoom?->academicYear ?? $years->active();
+
         return response()->json(['data' => [
             'student' => $student,
+            'academic_year' => $academicYear?->only(['id', 'name', 'is_active']),
             'children' => $children->map(fn ($child) => [
                 'id' => $child->id,
                 'name' => $child->user?->name,

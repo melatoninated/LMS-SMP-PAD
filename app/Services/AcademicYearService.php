@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Models\AcademicYear;
 use App\Models\Semester;
 use App\Models\Student;
+use App\Support\SemesterContext;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
 class AcademicYearService
@@ -17,6 +19,65 @@ class AcademicYearService
     public function activeSemester(): ?Semester
     {
         return Semester::where('is_active', true)->where('is_deleted', false)->first();
+    }
+
+    /**
+     * Semester picked in the teacher/student period selector. The frontend
+     * appends ?selected_semester_id= to every teacher/student request; an
+     * unknown or deleted id falls back to the active semester.
+     */
+    public function selectedSemester(?Request $request = null): ?Semester
+    {
+        $request ??= request();
+        $id = $request?->query('selected_semester_id');
+
+        if (is_scalar($id) && ctype_digit((string) $id)) {
+            $semester = Semester::where('is_deleted', false)
+                ->whereHas('academicYear', fn ($q) => $q->where('is_deleted', false))
+                ->find((int) $id);
+            if ($semester !== null) {
+                return $semester;
+            }
+        }
+
+        return $this->activeSemester();
+    }
+
+    /**
+     * Academic year of the selected semester, falling back to the active year.
+     */
+    public function selectedYearId(?Request $request = null): ?int
+    {
+        return $this->selectedSemester($request)?->academic_year_id ?? $this->active()?->id;
+    }
+
+    /**
+     * Semester that new content of the given academic year is tagged with:
+     * the semester selected in the portal when it belongs to that year,
+     * otherwise the year's active semester, the one whose dates contain
+     * today, or the first one. Null when the year has no semesters.
+     */
+    public function semesterIdForYear(?int $academicYearId): ?int
+    {
+        if ($academicYearId === null) {
+            return null;
+        }
+
+        $selected = app(SemesterContext::class)->semester();
+        if ($selected !== null && (int) $selected->academic_year_id === $academicYearId) {
+            return $selected->id;
+        }
+
+        $semesters = Semester::where('academic_year_id', $academicYearId)
+            ->where('is_deleted', false)
+            ->orderBy('semester_number')
+            ->get();
+        $today = now()->toDateString();
+
+        return ($semesters->firstWhere('is_active', true)
+            ?? $semesters->first(fn (Semester $s) => $s->start_date && $s->end_date
+                && $s->start_date->toDateString() <= $today && $s->end_date->toDateString() >= $today)
+            ?? $semesters->first())?->id;
     }
 
     public function expectedGrade(int $cohortYear, ?AcademicYear $year = null): ?int

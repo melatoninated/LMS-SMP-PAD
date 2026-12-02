@@ -34,6 +34,7 @@ class StudentController extends Controller
     public function dashboard(Request $request, AcademicYearService $years)
     {
         $student = $request->user()->student;
+        $selectedYearId = $years->selectedYearId($request);
         $courses = Course::with([
             'teacher:id,user_id',
             'teacher.user:id,name',
@@ -43,6 +44,8 @@ class StudentController extends Controller
             ->where('is_active', true)
             ->get()
             ->filter(fn (Course $course) => app(AssessmentService::class)->canStudentViewCourse($student, $course))
+            // Only the academic year of the semester picked in the period selector.
+            ->filter(fn (Course $course) => $course->academic_year_id === null || $course->academic_year_id === $selectedYearId)
             ->values();
 
         $this->attachCourseProgressSummary($courses, $student->id);
@@ -53,6 +56,7 @@ class StudentController extends Controller
                 'expected_grade' => $years->studentExpectedGrade($student),
                 'class_update_required' => $years->classUpdateRequired($student),
                 'active_semester' => $this->formatActiveSemester($years->activeSemester()),
+                'selected_semester' => $this->formatActiveSemester($years->selectedSemester($request)),
                 'courses' => $courses,
             ],
         ]);
@@ -62,6 +66,7 @@ class StudentController extends Controller
     {
         $student = $request->user()->student;
         $grade = $years->studentExpectedGrade($student);
+        $selectedYearId = $years->selectedYearId($request);
 
         $courses = Course::with([
             'teacher:id,user_id',
@@ -73,6 +78,8 @@ class StudentController extends Controller
             ->orderBy('target_grade')
             ->get()
             ->filter(fn (Course $course) => app(AssessmentService::class)->canStudentViewCourse($student, $course))
+            // Only the academic year of the semester picked in the period selector.
+            ->filter(fn (Course $course) => $course->academic_year_id === null || $course->academic_year_id === $selectedYearId)
             ->values();
 
         $this->attachCourseProgressSummary($courses, $student->id);
@@ -80,6 +87,7 @@ class StudentController extends Controller
         return response()->json([
             'data' => $courses,
             'expected_grade' => $grade,
+            'selected_semester' => $this->formatActiveSemester($years->selectedSemester($request)),
         ]);
     }
 
@@ -148,6 +156,8 @@ class StudentController extends Controller
             'assessment.section.course.academicYear',
         ])
             ->where('student_id', $student->id)
+            // Only submissions of the selected semester (section global scope).
+            ->whereHas('assessment.section')
             ->latest('submitted_at')
             ->latest('id')
             ->get()
@@ -161,6 +171,7 @@ class StudentController extends Controller
         $student = $request->user()->student;
 
         abort_unless($submission->student_id === $student->id, 403);
+        abort_unless($submission->assessment()->whereHas('section')->exists(), 404, 'Submission tidak tersedia pada semester ini.');
         abort_unless(
             in_array($submission->status, ['submitted', 'graded', 'auto_submitted'], true),
             403,
@@ -234,6 +245,8 @@ class StudentController extends Controller
             'assessment.section.course.teacher.user',
         ])
             ->where('student_id', $student->id)
+            // Only submissions of the selected semester (section global scope).
+            ->whereHas('assessment.section')
             ->latest('submitted_at')
             ->latest('id')
             ->get()
@@ -344,6 +357,7 @@ class StudentController extends Controller
                 ->join('sections', 'sections.id', '=', 'materials.section_id')
                 ->join('courses', 'courses.id', '=', 'sections.course_id')
                 ->where('material_progress.student_id', $student->id)
+                ->whereIn('sections.id', Section::query()->select('sections.id'))
                 ->select(
                     'materials.id as material_id',
                     'materials.title as material_title',
@@ -372,6 +386,7 @@ class StudentController extends Controller
             $reports = app(GradeReportService::class);
             Submission::with('assessment.section.course')
                 ->where('student_id', $student->id)
+                ->whereHas('assessment.section')
                 ->latest('submitted_at')
                 ->get()
                 ->each(function (Submission $submission) use ($activities, $reports) {
@@ -410,6 +425,7 @@ class StudentController extends Controller
         $activeYear = $years->active();
 
         $items = AcademicYear::where('is_deleted', false)
+            ->with(['semesters' => fn ($q) => $q->where('is_deleted', false)->orderBy('semester_number')])
             ->orderByDesc('start_year')
             ->get()
             ->map(function (AcademicYear $year) use ($student, $histories, $years) {
@@ -430,6 +446,10 @@ class StudentController extends Controller
                         'name' => $classRoom->name,
                         'grade_level' => $classRoom->grade_level,
                     ] : null,
+                    // Read by the period selector (same shape as teacher/academic-years).
+                    'semesters' => $year->semesters
+                        ->map(fn (Semester $semester) => $this->formatActiveSemester($semester))
+                        ->values(),
                 ];
             })
             ->values();
