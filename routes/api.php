@@ -27,7 +27,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::delete('{notification}', [NotificationController::class, 'destroy']);
     });
 
-    Route::middleware(['force.password', 'role:admin'])->prefix('admin')->group(function () {
+    Route::middleware(['force.password', 'role:admin', 'semester:explicit'])->prefix('admin')->group(function () {
         Route::get('dashboard', [AdminController::class, 'dashboard']);
         Route::match(['get', 'post'], 'teachers', [AdminController::class, 'teachers']);
         Route::post('teachers/import', [AdminController::class, 'importTeachers']);
@@ -62,9 +62,10 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::match(['get', 'post'], 'semesters', [AdminController::class, 'semesters']);
         Route::match(['put', 'patch', 'delete'], 'semesters/{semester}', [AdminController::class, 'semester']);
         Route::post('semesters/{semester}/activate', [AdminController::class, 'activateSemester']);
+        Route::get('academic-periods', [AdminController::class, 'academicPeriods']);
     });
 
-    Route::middleware(['force.password', 'role:teacher', 'semester'])->prefix('teacher')->group(function () {
+    Route::middleware(['force.password', 'role:teacher', 'semester', 'semester.write'])->prefix('teacher')->group(function () {
         Route::get('dashboard', [TeacherController::class, 'dashboard']);
         Route::get('exams', [TeacherController::class, 'exams']);
         Route::get('academic-years', [TeacherController::class, 'academicYears']);
@@ -122,7 +123,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('assessments/{assessment}/remind', [TeacherFeatureController::class, 'remindAssessmentStudents']);
     });
 
-    Route::middleware(['force.password', 'role:student', 'semester'])->prefix('student')->group(function () {
+    Route::middleware(['force.password', 'role:student', 'semester', 'semester.write'])->prefix('student')->group(function () {
         Route::get('dashboard', [StudentController::class, 'dashboard']);
         Route::get('courses', [StudentController::class, 'courses']);
         Route::post('courses/{course}/enroll', [StudentController::class, 'enroll']);
@@ -143,8 +144,9 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::match(['put', 'patch'], 'profile/profiling', [StudentController::class, 'saveProfiling']);
     });
 
-    Route::middleware(['force.password', 'role:parent'])->prefix('parent')->group(function () {
+    Route::middleware(['force.password', 'role:parent', 'semester:explicit'])->prefix('parent')->group(function () {
         Route::get('dashboard', [ParentController::class, 'dashboard']);
+        Route::get('academic-years', [ParentController::class, 'academicYears']);
         Route::match(['put', 'patch'], 'profile', [ParentController::class, 'updateProfile']);
     });
 });

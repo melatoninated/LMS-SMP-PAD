@@ -35,7 +35,17 @@ class ParentController extends Controller
             abort_unless($children->contains('id', (int) $selectedId), 403, 'Siswa ini tidak terhubung dengan akun Anda.');
         }
         $student = $children->firstWhere('id', (int) ($selectedId ?? $profile->student_id)) ?? $children->first();
+
+        // Period selector: with ?selected_semester_id= only that semester's
+        // academic year is shown (sections of the other semester are hidden by
+        // SemesterScope). Without it the dashboard stays unfiltered.
+        $selectedSemester = $request->query('selected_semester_id') !== null ? $years->selectedSemester($request) : null;
+        $selectedYearId = $selectedSemester?->academic_year_id;
+        $inSelectedYear = fn (?Course $course) => $course !== null
+            && ($selectedYearId === null || $course->academic_year_id === null || (int) $course->academic_year_id === (int) $selectedYearId);
+
         $courses = Course::where('is_active', true)->where('is_deleted', false)->get()
+            ->filter(fn (Course $course) => $inSelectedYear($course))
             ->filter(fn (Course $course) => app(AssessmentService::class)->canStudentViewCourse($student, $course))
             ->map(function (Course $course) use ($student, $groups) {
                 // Own + grouped (sibling rombel) published materials visible to this rombel.
@@ -52,6 +62,11 @@ class ParentController extends Controller
 
         $submissions = Submission::where('student_id', $student->id)
             ->with('assessment.section.course')->latest()->get();
+        if ($selectedSemester !== null) {
+            $submissions = $submissions
+                ->filter(fn (Submission $submission) => $inSelectedYear($submission->assessment?->section?->course))
+                ->values();
+        }
 
         // Hide draft / unpublished grades from parents (GURU-006).
         $submissions->each(function (Submission $submission) use ($reports) {
@@ -73,11 +88,12 @@ class ParentController extends Controller
         // The year chip on the parent dashboard reads student.class_room.academic_year
         // first, then data.academic_year; fall back to the active year when the
         // child's class has none.
-        $academicYear = $student->classRoom?->academicYear ?? $years->active();
+        $academicYear = $selectedSemester?->academicYear ?? $student->classRoom?->academicYear ?? $years->active();
 
         return response()->json(['data' => [
             'student' => $student,
             'academic_year' => $academicYear?->only(['id', 'name', 'is_active']),
+            'selected_semester' => $selectedSemester?->only(['id', 'academic_year_id', 'semester_number', 'name', 'is_active']),
             'children' => $children->map(fn ($child) => [
                 'id' => $child->id,
                 'name' => $child->user?->name,
@@ -91,6 +107,15 @@ class ParentController extends Controller
             'submissions' => $submissions,
             'alerts' => ['pending_grading' => $submissions->where('status', 'submitted')->count()],
         ]]);
+    }
+
+    /**
+     * GET /api/parent/academic-years — options for the parent semester
+     * dropdown (read-only). Same shape as GET teacher/academic-years.
+     */
+    public function academicYears(AcademicYearService $years)
+    {
+        return response()->json(['data' => $years->periodOptions()]);
     }
 
     /**

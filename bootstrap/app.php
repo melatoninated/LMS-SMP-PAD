@@ -16,6 +16,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'role' => App\Http\Middleware\EnsureRole::class,
             'force.password' => App\Http\Middleware\ForcePasswordChange::class,
             'semester' => App\Http\Middleware\ApplySemesterContext::class,
+            'semester.write' => App\Http\Middleware\EnsureActiveSemesterForWrites::class,
         ]);
         $middleware->api(append: [
             App\Http\Middleware\RecordApiActivity::class,

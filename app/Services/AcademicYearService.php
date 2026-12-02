@@ -80,6 +80,44 @@ class AcademicYearService
             ?? $semesters->first())?->id;
     }
 
+    /**
+     * Options for the topbar period selector (admin / parent), in the same
+     * shape as GET teacher/academic-years:
+     * { active_academic_year_id, active_semester, academic_years[{..., semesters[]}] }.
+     */
+    public function periodOptions(): array
+    {
+        $formatSemester = fn (Semester $semester) => [
+            'id' => $semester->id,
+            'name' => $semester->name,
+            'semester_number' => $semester->semester_number,
+            'start_date' => $semester->start_date?->toDateString(),
+            'end_date' => $semester->end_date?->toDateString(),
+            'is_active' => (bool) $semester->is_active,
+        ];
+
+        $years = AcademicYear::where('is_deleted', false)
+            ->with(['semesters' => fn ($q) => $q->where('is_deleted', false)->orderBy('semester_number')])
+            ->orderByDesc('start_year')
+            ->get()
+            ->map(fn (AcademicYear $year) => [
+                'id' => $year->id,
+                'name' => $year->name,
+                'start_year' => $year->start_year,
+                'is_active' => (bool) $year->is_active,
+                'semesters' => $year->semesters->map($formatSemester)->values(),
+            ])
+            ->values();
+
+        $activeSemester = $this->activeSemester();
+
+        return [
+            'active_academic_year_id' => $this->active()?->id,
+            'active_semester' => $activeSemester ? $formatSemester($activeSemester) : null,
+            'academic_years' => $years,
+        ];
+    }
+
     public function expectedGrade(int $cohortYear, ?AcademicYear $year = null): ?int
     {
         $year ??= $this->active();

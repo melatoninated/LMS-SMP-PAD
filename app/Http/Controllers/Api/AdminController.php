@@ -857,6 +857,16 @@ class AdminController extends Controller
         ]);
     }
 
+    /**
+     * GET /api/admin/academic-periods — options for the admin topbar semester
+     * dropdown (view/filter only; the active semester is still set through
+     * "Tahun Ajaran & Semester"). Same shape as GET teacher/academic-years.
+     */
+    public function academicPeriods(AcademicYearService $academicYearService)
+    {
+        return response()->json(['data' => $academicYearService->periodOptions()]);
+    }
+
     // ─── Submissions & Grades ─────────────────────────────────────
 
     public function submissions(Request $request, GradeReportService $reports)

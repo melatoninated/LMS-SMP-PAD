@@ -20,8 +20,19 @@ class ApplySemesterContext
         private readonly SemesterContext $context,
     ) {}
 
-    public function handle(Request $request, Closure $next): Response
+    /**
+     * `semester:explicit` (admin / parent) only filters when the request
+     * carries ?selected_semester_id=, so pages that do not send it keep their
+     * unfiltered behaviour.
+     */
+    public function handle(Request $request, Closure $next, ?string $mode = null): Response
     {
+        if ($mode === 'explicit' && $request->query('selected_semester_id') === null) {
+            $this->context->set(null);
+
+            return $next($request);
+        }
+
         $this->context->set($this->years->selectedSemester($request));
 
         return $next($request);
