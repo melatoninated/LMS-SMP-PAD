@@ -4,8 +4,12 @@ namespace App\Services;
 
 use App\Models\ClassRoom;
 use App\Models\Course;
+use App\Models\Scopes\SemesterScope;
+use App\Models\Semester;
 use App\Models\Submission;
 use App\Models\Teacher;
+use App\Support\SchemaColumns;
+use App\Support\SemesterContext;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -18,8 +22,10 @@ class GradeReportService
             'class_room_id' => ['nullable', 'integer', 'exists:class_rooms,id'],
             'class_room_ids' => ['nullable', 'array'],
             'class_room_ids.*' => ['integer', 'exists:class_rooms,id'],
+            'grade_level' => ['nullable', 'integer', 'in:7,8,9'],
             'subject_id' => ['nullable', 'integer', 'exists:subjects,id'],
             'academic_year_id' => ['nullable', 'integer', 'exists:academic_years,id'],
+            'semester_id' => ['nullable', 'integer', 'exists:semesters,id'],
             'course_id' => ['nullable', 'integer', 'exists:courses,id'],
             'course_ids' => ['nullable', 'array'],
             'course_ids.*' => ['integer', 'exists:courses,id'],
@@ -54,51 +60,99 @@ class GradeReportService
         $teacherId = $teacher?->id ?? ($filters['teacher_id'] ?? null);
         $courseIds = $filters['course_ids'] ?? (! empty($filters['course_id']) ? [(int) $filters['course_id']] : []);
         $classRoomIds = $filters['class_room_ids'] ?? (! empty($filters['class_room_id']) ? [(int) $filters['class_room_id']] : []);
+        $semester = ! empty($filters['semester_id']) ? Semester::find((int) $filters['semester_id']) : null;
+        $gradeLevel = ! empty($filters['grade_level']) ? (int) $filters['grade_level'] : null;
 
         return Submission::query()
             ->with([
                 'student.user',
                 'student.classRoom',
-                'assessment.section.course.teacher.user',
-                'assessment.section.course.classRoom',
-                'assessment.section.course.teachingAssignment.subject',
-                'assessment.section.course.academicYear',
+                'assessment.section' => function ($q) use ($semester) {
+                    if ($semester !== null) {
+                        $q->withoutGlobalScope(SemesterScope::class);
+                    }
+                    $q->with([
+                        'semester:id,name,semester_number',
+                        'course.teacher.user',
+                        'course.classRoom',
+                        'course.teachingAssignment.subject',
+                        'course.academicYear',
+                    ]);
+                },
                 'answers.question',
             ])
             ->whereHas('student', fn (Builder $q) => $q->where('is_deleted', false))
-            ->when($courseIds !== [], fn (Builder $q) => $this->applyCourseFilter($q, $courseIds))
-            ->whereHas('assessment.section.course', function (Builder $q) use ($teacherId, $filters) {
-                $q->where('is_deleted', false);
+            ->when($courseIds !== [], fn (Builder $q) => $this->applyCourseFilter($q, $courseIds, $semester))
+            ->tap(function (Builder $q) use ($teacherId, $filters, $semester) {
+                $this->whereSection($q, $semester, function (Builder $s) use ($teacherId, $filters, $semester) {
+                    if ($semester !== null && SchemaColumns::has('sections', 'semester_id')) {
+                        $s->where(fn (Builder $sem) => $sem->whereNull('sections.semester_id')->orWhere('sections.semester_id', $semester->id));
+                    }
 
-                if ($teacherId !== null) {
-                    $q->where('teacher_id', $teacherId);
-                }
+                    $s->whereHas('course', function (Builder $c) use ($teacherId, $filters, $semester) {
+                        $c->where('is_deleted', false);
 
-                if (! empty($filters['academic_year_id'])) {
-                    $q->where('academic_year_id', $filters['academic_year_id']);
-                }
+                        if ($teacherId !== null) {
+                            $c->where('teacher_id', $teacherId);
+                        }
 
-                if (! empty($filters['subject_id'])) {
-                    $q->whereHas('teachingAssignment', fn (Builder $ta) => $ta->where('subject_id', $filters['subject_id']));
-                }
+                        if (! empty($filters['academic_year_id'])) {
+                            $c->where('academic_year_id', (int) $filters['academic_year_id']);
+                        }
+
+                        if ($semester !== null) {
+                            $c->where('academic_year_id', $semester->academic_year_id);
+                        }
+
+                        if (! empty($filters['subject_id'])) {
+                            $c->whereHas('teachingAssignment', fn (Builder $ta) => $ta->where('subject_id', $filters['subject_id']));
+                        }
+                    });
+                });
             })
             ->when(! empty($filters['assessment_id']), fn (Builder $q) => $q->where('assessment_id', $filters['assessment_id']))
             ->when(! empty($filters['status']), fn (Builder $q) => $q->where('status', $filters['status']))
-            ->when($classRoomIds !== [], function (Builder $q) use ($classRoomIds) {
+            ->when($gradeLevel !== null, function (Builder $q) use ($gradeLevel, $semester) {
+                $q->where(function (Builder $sub) use ($gradeLevel, $semester) {
+                    $this->whereSection($sub, $semester, function (Builder $s) use ($gradeLevel) {
+                        $s->whereHas('course.classRoom', fn (Builder $c) => $c->where('grade_level', $gradeLevel));
+                    });
+
+                    $sub->orWhere(function (Builder $legacy) use ($gradeLevel, $semester) {
+                        $this->whereSection($legacy, $semester, function (Builder $s) {
+                            $s->whereHas('course', fn (Builder $c) => $c->whereNull('class_room_id'));
+                        });
+
+                        $legacy->where(function (Builder $fallback) use ($gradeLevel, $semester) {
+                            $fallback->whereHas('student.classRoom', fn (Builder $c) => $c->where('grade_level', $gradeLevel))
+                                ->orWhere(function (Builder $noStudentClass) use ($gradeLevel, $semester) {
+                                    $noStudentClass->whereHas('student', fn (Builder $s) => $s->whereNull('class_room_id'));
+                                    $this->whereSection($noStudentClass, $semester, function (Builder $s) use ($gradeLevel) {
+                                        $s->whereHas('course', fn (Builder $c) => $c->where('target_grade', $gradeLevel));
+                                    });
+                                });
+                        });
+                    });
+                });
+            })
+            ->when($classRoomIds !== [], function (Builder $q) use ($classRoomIds, $semester) {
                 $classYears = ClassRoom::whereIn('id', $classRoomIds)->pluck('academic_year_id', 'id');
 
-                $q->where(function (Builder $sub) use ($classRoomIds, $classYears) {
+                $q->where(function (Builder $sub) use ($classRoomIds, $classYears, $semester) {
                     // Course bound to the rombel.
-                    $sub->whereHas('assessment.section.course', fn (Builder $c) => $c->whereIn('class_room_id', $classRoomIds));
+                    $this->whereSection($sub, $semester, function (Builder $s) use ($classRoomIds) {
+                        $s->whereHas('course', fn (Builder $c) => $c->whereIn('class_room_id', $classRoomIds));
+                    });
 
                     // Legacy course without rombel, or grouped (multi-rombel)
                     // content owned by a sibling course: use the student's rombel
                     // for the same academic year.
                     foreach ($classRoomIds as $classRoomId) {
                         $yearId = $classYears[$classRoomId] ?? null;
-                        $sub->orWhere(function (Builder $fallback) use ($classRoomId, $yearId) {
-                            $fallback->whereHas('student', fn (Builder $s) => $s->where('class_room_id', $classRoomId))
-                                ->whereHas('assessment.section.course', function (Builder $c) use ($yearId) {
+                        $sub->orWhere(function (Builder $fallback) use ($classRoomId, $yearId, $semester) {
+                            $fallback->whereHas('student', fn (Builder $s) => $s->where('class_room_id', $classRoomId));
+                            $this->whereSection($fallback, $semester, function (Builder $s) use ($yearId) {
+                                $s->whereHas('course', function (Builder $c) use ($yearId) {
                                     $c->where(function (Builder $cc) use ($yearId) {
                                         $cc->whereNull('class_room_id');
                                         if ($yearId !== null) {
@@ -106,6 +160,7 @@ class GradeReportService
                                         }
                                     });
                                 });
+                            });
                         });
                     }
                 });
@@ -114,18 +169,30 @@ class GradeReportService
             ->latest('id');
     }
 
+    private function whereSection(Builder $query, ?Semester $semester, callable $callback): void
+    {
+        $query->whereHas('assessment', function (Builder $a) use ($semester, $callback) {
+            $a->whereHas('section', function (Builder $s) use ($semester, $callback) {
+                if ($semester !== null) {
+                    $s->withoutGlobalScope(SemesterScope::class);
+                }
+                $callback($s);
+            });
+        });
+    }
+
     /**
      * Course filter that also covers grouped (multi-rombel) content: submissions
      * to an assessment owned by a sibling course count for course X when the
      * student belongs to X's rombel.
      */
-    private function applyCourseFilter(Builder $query, array $courseIds): void
+    private function applyCourseFilter(Builder $query, array $courseIds, ?Semester $semester = null): void
     {
         $groups = app(CourseGroupService::class);
         $courses = Course::whereIn('id', $courseIds)->get();
 
-        $query->where(function (Builder $sub) use ($courses, $courseIds, $groups) {
-            $sub->whereHas('assessment.section', fn (Builder $s) => $s->whereIn('course_id', $courseIds));
+        $query->where(function (Builder $sub) use ($courses, $courseIds, $groups, $semester) {
+            $this->whereSection($sub, $semester, fn (Builder $s) => $s->whereIn('course_id', $courseIds));
 
             foreach ($courses as $course) {
                 if ($course->class_room_id === null) {
@@ -137,9 +204,9 @@ class GradeReportService
                     continue;
                 }
 
-                $sub->orWhere(function (Builder $grouped) use ($course, $siblingIds) {
-                    $grouped->whereHas('assessment.section', fn (Builder $s) => $s->whereIn('course_id', $siblingIds))
-                        ->whereHas('student', fn (Builder $s) => $s->where('class_room_id', $course->class_room_id));
+                $sub->orWhere(function (Builder $grouped) use ($course, $siblingIds, $semester) {
+                    $this->whereSection($grouped, $semester, fn (Builder $s) => $s->whereIn('course_id', $siblingIds));
+                    $grouped->whereHas('student', fn (Builder $s) => $s->where('class_room_id', $course->class_room_id));
                 });
             }
         });
@@ -209,67 +276,90 @@ class GradeReportService
         $groups = app(CourseGroupService::class);
         $classRoomIds = $filters['class_room_ids'] ?? [];
         $courseIds = $filters['course_ids'] ?? [];
+        $gradeLevel = ! empty($filters['grade_level']) ? (int) $filters['grade_level'] : null;
+        $semester = ! empty($filters['semester_id']) ? Semester::find((int) $filters['semester_id']) : null;
         $now = now();
 
-        $courses = Course::query()
-            ->where('is_deleted', false)
-            ->with(['teacher.user:id,name', 'classRoom:id,name,grade_level', 'teachingAssignment.subject:id,name', 'academicYear:id,name'])
-            ->when(! empty($filters['academic_year_id']), fn (Builder $q) => $q->where('academic_year_id', $filters['academic_year_id']))
-            ->when(! empty($filters['teacher_id']), fn (Builder $q) => $q->where('teacher_id', $filters['teacher_id']))
-            ->when(! empty($filters['subject_id']), fn (Builder $q) => $q->whereHas('teachingAssignment', fn (Builder $ta) => $ta->where('subject_id', $filters['subject_id'])))
-            ->when($classRoomIds !== [], fn (Builder $q) => $q->whereIn('class_room_id', $classRoomIds))
-            ->when($courseIds !== [], fn (Builder $q) => $q->whereIn('id', $courseIds))
-            ->get();
+        $semesterContext = app(SemesterContext::class);
+        $previousSemester = $semesterContext->semester();
 
-        return $courses->map(function (Course $course) use ($groups, $now) {
-            $materialIds = $groups->visibleMaterials($course)->keys();
-            $assessments = $groups->visibleAssessments($course);
-            $activeAssessments = $assessments->filter(fn ($a) => ($a->start_at === null || $a->start_at <= $now)
-                && ($a->end_at === null || $a->end_at >= $now));
-            $studentIds = $groups->studentsForCourse($course)->pluck('id');
+        if ($semester !== null) {
+            $semesterContext->set($semester);
+        }
 
-            $averageProgress = null;
-            if ($studentIds->isNotEmpty() && $materialIds->isNotEmpty()) {
-                $completed = \Illuminate\Support\Facades\DB::table('material_progress')
-                    ->whereIn('student_id', $studentIds)
-                    ->whereIn('material_id', $materialIds)
-                    ->selectRaw('student_id, count(*) as done')
-                    ->groupBy('student_id')
-                    ->pluck('done', 'student_id');
-                $total = $materialIds->count();
-                $averageProgress = round($studentIds->avg(fn ($id) => min(100, ((int) ($completed[$id] ?? 0)) / $total * 100)), 2);
+        try {
+            $courses = Course::query()
+                ->where('is_deleted', false)
+                ->with(['teacher.user:id,name', 'classRoom:id,name,grade_level', 'teachingAssignment.subject:id,name', 'academicYear:id,name'])
+                ->when(! empty($filters['academic_year_id']), fn (Builder $q) => $q->where('academic_year_id', (int) $filters['academic_year_id']))
+                ->when($semester !== null, fn (Builder $q) => $q->where('academic_year_id', $semester->academic_year_id))
+                ->when($gradeLevel !== null, function (Builder $q) use ($gradeLevel) {
+                    $q->where(function (Builder $sub) use ($gradeLevel) {
+                        $sub->whereHas('classRoom', fn (Builder $c) => $c->where('grade_level', $gradeLevel))
+                            ->orWhere(fn (Builder $legacy) => $legacy->whereNull('class_room_id')->where('target_grade', $gradeLevel));
+                    });
+                })
+                ->when(! empty($filters['teacher_id']), fn (Builder $q) => $q->where('teacher_id', $filters['teacher_id']))
+                ->when(! empty($filters['subject_id']), fn (Builder $q) => $q->whereHas('teachingAssignment', fn (Builder $ta) => $ta->where('subject_id', $filters['subject_id'])))
+                ->when($classRoomIds !== [], fn (Builder $q) => $q->whereIn('class_room_id', $classRoomIds))
+                ->when($courseIds !== [], fn (Builder $q) => $q->whereIn('id', $courseIds))
+                ->get();
+
+            return $courses->map(function (Course $course) use ($groups, $now) {
+                $materialIds = $groups->visibleMaterials($course)->keys();
+                $assessments = $groups->visibleAssessments($course);
+                $activeAssessments = $assessments->filter(fn ($a) => ($a->start_at === null || $a->start_at <= $now)
+                    && ($a->end_at === null || $a->end_at >= $now));
+                $studentIds = $groups->studentsForCourse($course)->pluck('id');
+
+                $averageProgress = null;
+                if ($studentIds->isNotEmpty() && $materialIds->isNotEmpty()) {
+                    $completed = \Illuminate\Support\Facades\DB::table('material_progress')
+                        ->whereIn('student_id', $studentIds)
+                        ->whereIn('material_id', $materialIds)
+                        ->selectRaw('student_id, count(*) as done')
+                        ->groupBy('student_id')
+                        ->pluck('done', 'student_id');
+                    $total = $materialIds->count();
+                    $averageProgress = round($studentIds->avg(fn ($id) => min(100, ((int) ($completed[$id] ?? 0)) / $total * 100)), 2);
+                }
+
+                $subject = $course->teachingAssignment?->subject;
+
+                return [
+                    'course_id' => $course->id,
+                    'course_name' => $course->name,
+                    'subject_id' => $subject?->id,
+                    'subject_name' => $subject?->name ?? $course->name,
+                    'class_room_id' => $course->classRoom?->id,
+                    'class_room_name' => $course->classRoom?->name,
+                    'grade_level' => $course->classRoom?->grade_level ?? $course->target_grade,
+                    'academic_year_id' => $course->academic_year_id,
+                    'academic_year_name' => $course->academicYear?->name,
+                    'teacher_id' => $course->teacher_id,
+                    'teacher_name' => $course->teacher?->user?->name,
+                    'teacher_employee_no' => $course->teacher?->employee_no,
+                    'modules_count' => $materialIds->count(),
+                    'assessments_count' => $assessments->count(),
+                    'active_assessments_count' => $activeAssessments->count(),
+                    'students_count' => $studentIds->count(),
+                    'average_progress_percent' => $averageProgress,
+                ];
+            })
+                ->sortBy([['grade_level', 'asc'], ['class_room_name', 'asc'], ['subject_name', 'asc']])
+                ->values();
+        } finally {
+            if ($semester !== null) {
+                $semesterContext->set($previousSemester);
             }
-
-            $subject = $course->teachingAssignment?->subject;
-
-            return [
-                'course_id' => $course->id,
-                'course_name' => $course->name,
-                'subject_id' => $subject?->id,
-                'subject_name' => $subject?->name ?? $course->name,
-                'class_room_id' => $course->classRoom?->id,
-                'class_room_name' => $course->classRoom?->name,
-                'grade_level' => $course->classRoom?->grade_level ?? $course->target_grade,
-                'academic_year_id' => $course->academic_year_id,
-                'academic_year_name' => $course->academicYear?->name,
-                'teacher_id' => $course->teacher_id,
-                'teacher_name' => $course->teacher?->user?->name,
-                'teacher_employee_no' => $course->teacher?->employee_no,
-                'modules_count' => $materialIds->count(),
-                'assessments_count' => $assessments->count(),
-                'active_assessments_count' => $activeAssessments->count(),
-                'students_count' => $studentIds->count(),
-                'average_progress_percent' => $averageProgress,
-            ];
-        })
-            ->sortBy([['grade_level', 'asc'], ['class_room_name', 'asc'], ['subject_name', 'asc']])
-            ->values();
+        }
     }
 
     public function formatRow(Submission $submission): array
     {
         $assessment = $submission->assessment;
-        $course = $assessment?->section?->course;
+        $section = $assessment?->section;
+        $course = $section?->course;
         $classRoom = $this->resolveClassRoom($submission);
         $rombelCourse = $this->resolveRombelCourse($course, $classRoom);
         $subject = $course?->teachingAssignment?->subject;
@@ -287,6 +377,8 @@ class GradeReportService
             'grade_level' => $classRoom?->grade_level ?? $course?->target_grade,
             'academic_year_id' => $course?->academic_year_id,
             'academic_year_name' => $course?->academicYear?->name,
+            'semester_id' => $section?->semester_id,
+            'semester_name' => $section?->semester?->name,
             'subject_id' => $subject?->id,
             'subject_name' => $subject?->name ?? $course?->name,
             // course_id = course of the student's rombel; owner_course_id = course
