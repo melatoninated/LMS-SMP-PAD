@@ -10,7 +10,7 @@ use Maatwebsite\Excel\Concerns\WithCustomCsvSettings;
 use Maatwebsite\Excel\Concerns\WithHeadingRow;
 
 /**
- * Teacher import (CSV / XLSX). Header row (case-insensitive, aliases allowed):
+ * Teacher import (CSV only). Header row (case-insensitive, aliases allowed):
  *   nama | name            required
  *   nip  | employee_no     required, unique (also the login username)
  *   email                  required, unique

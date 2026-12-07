@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Exports\StudentImportTemplateExport;
 use App\Imports\StudentsImport;
+use App\Imports\TeachersImport;
 use App\Models\AcademicYear;
 use App\Models\AuditLog;
 use App\Models\ClassRoom;
@@ -157,14 +158,15 @@ class AdminController extends Controller
 
     public function studentImportTemplate()
     {
-        return Excel::download(new StudentImportTemplateExport, 'template_import_siswa.xlsx');
+        return Excel::download(new StudentImportTemplateExport, 'template_import_siswa.csv', \Maatwebsite\Excel\Excel::CSV);
     }
 
     public function importStudents(Request $request)
     {
-        $request->validate(['file' => ['required', 'file', 'mimes:xlsx', 'max:10240']]);
-        $import = new StudentsImport;
-        Excel::import($import, $request->file('file'));
+        $request->validate(['file' => ['required', 'file', 'extensions:csv', 'mimes:csv,txt', 'max:10240']]);
+        $file = $request->file('file');
+        $import = new StudentsImport(TeachersImport::detectDelimiter($file->getRealPath()));
+        Excel::import($import, $file, null, \Maatwebsite\Excel\Excel::CSV);
 
         return back()->with('status', "Import selesai. Berhasil: {$import->imported}. Gagal: ".count($import->failures))->with('import_failures', $import->failures);
     }

@@ -322,11 +322,10 @@ class AdminController extends Controller
 
     public function importTeachers(Request $request)
     {
-        $request->validate(['file' => ['required', 'file', 'mimes:csv,txt,xlsx', 'max:10240']]);
+        $request->validate(['file' => ['required', 'file', 'extensions:csv', 'mimes:csv,txt', 'max:10240']]);
         $file = $request->file('file');
         $import = new TeachersImport(TeachersImport::detectDelimiter($file->getRealPath()));
-        $type = in_array(strtolower($file->getClientOriginalExtension()), ['csv', 'txt'], true) ? \Maatwebsite\Excel\Excel::CSV : null;
-        Excel::import($import, $file, null, $type);
+        Excel::import($import, $file, null, \Maatwebsite\Excel\Excel::CSV);
         if ($import->failures) {
             return response()->json([
                 'message' => 'Impor dibatalkan; tidak ada data yang disimpan.',
@@ -342,9 +341,10 @@ class AdminController extends Controller
 
     public function importStudents(Request $request)
     {
-        $request->validate(['file' => ['required', 'file', 'mimes:xlsx', 'max:10240']]);
-        $import = new StudentsImport;
-        Excel::import($import, $request->file('file'));
+        $request->validate(['file' => ['required', 'file', 'extensions:csv', 'mimes:csv,txt', 'max:10240']]);
+        $file = $request->file('file');
+        $import = new StudentsImport(TeachersImport::detectDelimiter($file->getRealPath()));
+        Excel::import($import, $file, null, \Maatwebsite\Excel\Excel::CSV);
         if ($import->failures) {
             return response()->json([
                 'message' => 'Impor dibatalkan; tidak ada data yang disimpan.',
